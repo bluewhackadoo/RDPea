@@ -84,10 +84,16 @@ contextBridge.exposeInMainWorld('rdpea', {
     ipcRenderer.on('rdp:disconnected', handler);
     return () => ipcRenderer.removeListener('rdp:disconnected', handler);
   },
-  onError: (callback: (connectionId: string, message: string) => void) => {
-    const handler = (_event: any, connectionId: string, message: string) => callback(connectionId, message);
+  // wolMac is set when a Wake-on-LAN packet was sent for this failed attempt
+  onError: (callback: (connectionId: string, message: string, wolMac?: string) => void) => {
+    const handler = (_event: any, connectionId: string, message: string, wolMac?: string) => callback(connectionId, message, wolMac);
     ipcRenderer.on('rdp:error', handler);
     return () => ipcRenderer.removeListener('rdp:error', handler);
+  },
+  onMacDetected: (callback: (connectionId: string, mac: string) => void) => {
+    const handler = (_event: any, connectionId: string, mac: string) => callback(connectionId, mac);
+    ipcRenderer.on('connections:mac-detected', handler);
+    return () => ipcRenderer.removeListener('connections:mac-detected', handler);
   },
 
   // Shell

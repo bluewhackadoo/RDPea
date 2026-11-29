@@ -6,7 +6,7 @@ import { autoUpdater } from 'electron-updater';
 import { exec } from 'child_process';
 import { RdpClient, RdpClientConfig, PointerUpdate } from './rdp';
 import { installKeyHook, uninstallKeyHook, HookedKeyEvent } from './keyhook';
-import { sendWakeOnLan } from './wol';
+import { sendWakeOnLan, lookupMac } from './wol';
 
 const isDev = !app.isPackaged;
 
@@ -483,6 +483,19 @@ async function hyperVInstallModule(): Promise<{ success: boolean; error?: string
   }
 }
 
+// A MAC learned from the ARP table while the host was up. The dashboard renderer owns the
+// connection list (and would overwrite a direct store write), so it saves it when it is open.
+function rememberMac(connectionId: string, mac: string): void {
+  sendDebugLog(connectionId, `[WOL] Learned MAC ${mac} from the ARP table`);
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('connections:mac-detected', connectionId, mac);
+    return;
+  }
+  const conns = loadConnections();
+  const c = conns.find((x) => x.id === connectionId);
+  if (c && !c.macAddress) { c.macAddress = mac; saveConnections(conns); }
+}
+
 function sendDebugLog(connectionId: string, message: string): void {
   if (!debugGlobal && !debugConnections.has(connectionId)) return;
   const sessionWin = sessionWindows.get(connectionId);
@@ -566,6 +579,7 @@ async function launchRdpConnection(conn: any): Promise<{ success: boolean; error
     client.on('log', (msg: string) => sendDebugLog(conn.id, msg));
 
     let tcpUp = false;
+    let wolSent = false; // one packet per attempt (a failed connect raises two error events)
     client.on('connect', () => { tcpUp = true; });
 
     // Forward bitmap frames to session window only (raw Uint8Array, no base64)
@@ -644,6 +658,11 @@ async function launchRdpConnection(conn: any): Promise<{ success: boolean; error
       }
       mainWindow?.webContents.send('rdp:connected', conn.id);
 
+      // Learn the MAC while the host is up, so a later Wake-on-LAN has a target (VMs are started via Hyper-V instead)
+      if (!conn.macAddress && !conn.hyperVEnabled) {
+        lookupMac(conn.host).then((mac) => { if (mac) rememberMac(conn.id, mac); });
+      }
+
       // Start polling local clipboard for changes to push to remote
       lastKnownClipboardText = clipboard.readText() || '';
       const poller = setInterval(() => {
@@ -686,17 +705,18 @@ async function launchRdpConnection(conn: any): Promise<{ success: boolean; error
       if (rdpClients.get(conn.id) !== client) return;
 
       console.error(`RDP error for ${conn.id}:`, err.message);
-      let message = err.message;
       // Host never answered on TCP, so it may be asleep: wake it and let the auto-retry reconnect
-      if (!tcpUp && conn.macAddress && sendWakeOnLan(conn.macAddress)) {
-        message += ' · Wake-on-LAN packet sent';
-        sendDebugLog(conn.id, `[WOL] Magic packet sent to ${conn.macAddress}`);
+      let wolMac: string | undefined;
+      if (!tcpUp && !wolSent && conn.macAddress && sendWakeOnLan(conn.macAddress)) {
+        wolSent = true;
+        wolMac = conn.macAddress;
+        sendDebugLog(conn.id, `[WOL] Magic packet sent to ${wolMac}`);
       }
       const sessionWin = sessionWindows.get(conn.id);
       if (sessionWin && !sessionWin.isDestroyed()) {
-        sessionWin.webContents.send('rdp:error', conn.id, message);
+        sessionWin.webContents.send('rdp:error', conn.id, err.message, wolMac);
       }
-      mainWindow?.webContents.send('rdp:error', conn.id, message);
+      mainWindow?.webContents.send('rdp:error', conn.id, err.message);
     });
 
     // Start connection

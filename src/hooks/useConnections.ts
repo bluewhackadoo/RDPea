@@ -108,6 +108,19 @@ export function useConnections() {
     }, 500);
   }, []);
 
+  // Main process learned a host's MAC from the ARP table; keep it unless the user already set one
+  useEffect(() => {
+    if (!window.rdpea) return;
+    return window.rdpea.onMacDetected((id, mac) => {
+      setConnections((prev) => {
+        if (!prev.some((c) => c.id === id && !c.macAddress)) return prev;
+        const next = prev.map((c) => (c.id === id ? { ...c, macAddress: mac } : c));
+        persistConnections(next);
+        return next;
+      });
+    });
+  }, [persistConnections]);
+
   const addConnection = useCallback((conn: RdpConnection) => {
     setConnections((prev) => {
       const next = [...prev, conn];

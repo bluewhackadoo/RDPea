@@ -7,7 +7,7 @@ export interface RdpConnection {
   password: string;
   domain: string;
   gateway: string;
-  /** If set, a Wake-on-LAN packet is sent whenever the host cannot be reached. */
+  /** If set, a Wake-on-LAN packet is sent whenever the host cannot be reached. Learned from the ARP table on connect when empty. */
   macAddress: string;
   width: number;
   height: number;
@@ -118,7 +118,8 @@ declare global {
       onPointer: (callback: (connectionId: string, update: PointerUpdateIPC) => void) => () => void;
       requestResize: (connectionId: string, width: number, height: number) => Promise<boolean>;
       onDisconnected: (callback: (connectionId: string) => void) => () => void;
-      onError: (callback: (connectionId: string, message: string) => void) => () => void;
+      onError: (callback: (connectionId: string, message: string, wolMac?: string) => void) => () => void;
+      onMacDetected: (callback: (connectionId: string, mac: string) => void) => () => void;
       openExternal: (url: string) => void;
       checkForUpdates: () => void;
       restartAndInstall: () => void;

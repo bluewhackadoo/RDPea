@@ -1,6 +1,8 @@
 // Wake-on-LAN: a magic packet is 6 × 0xFF followed by the target MAC 16 times, sent as a UDP broadcast.
 import dgram from 'dgram';
+import dns from 'dns';
 import os from 'os';
+import { execFile } from 'child_process';
 
 const WOL_PORT = 9;
 
@@ -45,4 +47,30 @@ export function sendWakeOnLan(mac: string): boolean {
     }
   });
   return true;
+}
+
+/** Find `ip` in `arp -a` / `ip neigh` output and return its MAC as AA:BB:CC:DD:EE:FF, else null. */
+export function parseArpTable(output: string, ip: string): string | null {
+  const ipToken = new RegExp(`(^|[^\\d.])${ip.replace(/\./g, '\\.')}([^\\d.]|$)`);
+  for (const line of output.split('\n')) {
+    if (!ipToken.test(line)) continue;
+    const m = line.match(/\b[0-9a-f]{1,2}(?:[:-][0-9a-f]{1,2}){5}\b/i);
+    if (!m) continue;
+    const octets = m[0].split(/[:-]/).map((o) => o.padStart(2, '0').toUpperCase());
+    // Broadcast/multicast (low bit of the first octet) and all-zero entries are not a host
+    if (parseInt(octets[0], 16) & 1 || octets.every((o) => o === '00')) continue;
+    return octets.join(':');
+  }
+  return null;
+}
+
+/** MAC of an on-link IPv4 host from the OS neighbour table. Routed and VPN hosts have no entry, so they give null. */
+export function lookupMac(host: string): Promise<string | null> {
+  return new Promise((resolve) => {
+    dns.lookup(host, { family: 4 }, (err, ip) => {
+      if (err || !ip) return resolve(null);
+      const [cmd, args]: [string, string[]] = process.platform === 'linux' ? ['ip', ['neigh']] : ['arp', ['-a']];
+      execFile(cmd, args, { windowsHide: true }, (e, stdout) => resolve(e ? null : parseArpTable(String(stdout), ip)));
+    });
+  });
 }

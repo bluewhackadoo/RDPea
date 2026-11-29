@@ -152,6 +152,8 @@ export function SessionView() {
   // Auto-retry state
   const [retryState, setRetryState] = useState<{ attempt: number; secondsLeft: number } | null>(null);
   const [retryExhausted, setRetryExhausted] = useState(false);
+  // Wake-on-LAN packets sent for this session since it last connected
+  const [wol, setWol] = useState<{ mac: string; count: number } | null>(null);
   const [autoRetryEnabled, setAutoRetryEnabled] = useState(true);
   const retryWindowStartRef = useRef<number | null>(null);
   const retryAttemptRef = useRef(0);
@@ -506,7 +508,7 @@ export function SessionView() {
     });
     const unsubConnected = window.rdpea.onConnected((id, info) => {
       if (id === connectionId) {
-        setIsConnected(true); setIsConnecting(false); setErrorMsg(null);
+        setIsConnected(true); setIsConnecting(false); setErrorMsg(null); setWol(null);
         // A successful connection resets the automatic retry budget
         retryWindowStartRef.current = null;
         retryAttemptRef.current = 0;
@@ -535,8 +537,10 @@ export function SessionView() {
     const unsubDisconnected = window.rdpea.onDisconnected((id) => {
       if (id === connectionId) { setIsConnected(false); setIsConnecting(false); }
     });
-    const unsubError = window.rdpea.onError((id, msg) => {
-      if (id === connectionId) { setErrorMsg(msg); setIsConnecting(false); setFailureSeq((s) => s + 1); }
+    const unsubError = window.rdpea.onError((id, msg, wolMac) => {
+      if (id !== connectionId) return;
+      setErrorMsg(msg); setIsConnecting(false); setFailureSeq((s) => s + 1);
+      if (wolMac) setWol((prev) => ({ mac: wolMac, count: (prev?.count || 0) + 1 }));
     });
 
     const unsubDebug = window.rdpea.onDebugLog((id, msg) => {
@@ -825,6 +829,13 @@ export function SessionView() {
     return () => { if (hintTimerRef.current) clearTimeout(hintTimerRef.current); };
   }, []);
 
+  const wolStatus = wol && (
+    <p className="text-xs text-primary-300 mt-3">
+      Wake-on-LAN packet sent to <span className="font-mono">{wol.mac}</span>
+      {wol.count > 1 && ` (${wol.count} so far)`} · waiting for the host to wake
+    </p>
+  );
+
   return (
     <div className="flex-1 flex flex-col bg-surface-950 min-h-0" onMouseMove={handleContainerMouseMove}>
       {/* ── Title bar (visible by default) ── */}
@@ -837,7 +848,7 @@ export function SessionView() {
             <span className="text-surface-600 text-xs">│</span>
             <div className={`w-2 h-2 rounded-full ${isConnected ? 'bg-green-400' : isConnecting ? 'bg-amber-400 animate-pulse' : 'bg-surface-600'}`} />
             <span className="text-xs text-surface-400 truncate max-w-[200px]">
-              {isConnecting ? 'Connecting…' : isConnected ? 'Connected' : retryState ? `Retrying in ${retryState.secondsLeft}s` : 'Disconnected'}
+              {isConnecting ? (wol ? 'Waking host…' : 'Connecting…') : isConnected ? 'Connected' : retryState ? `Retrying in ${retryState.secondsLeft}s` : 'Disconnected'}
               {connectionId && ` — ${connectionId.slice(0, 8)}`}
             </span>
           </div>
@@ -925,12 +936,13 @@ export function SessionView() {
         ) : isConnecting ? (
           <div className="text-center">
             <Loader2 className="w-12 h-12 text-primary-400 mx-auto mb-4 animate-spin" />
-            <h3 className="text-lg font-medium text-surface-300 mb-1">Connecting…</h3>
+            <h3 className="text-lg font-medium text-surface-300 mb-1">{wol ? 'Waking host…' : 'Connecting…'}</h3>
             <p className="text-sm text-surface-500">
               {retryAttemptRef.current > 0
                 ? `Retry attempt ${retryAttemptRef.current} of ${AUTO_RETRY_MAX_ATTEMPTS}`
                 : 'Establishing RDP connection'}
             </p>
+            {wolStatus}
           </div>
         ) : (
           <div className="text-center max-w-md">
@@ -945,6 +957,7 @@ export function SessionView() {
                 {errorMsg}
               </p>
             )}
+            {wolStatus}
             {retryState && (
               <p className="text-sm text-surface-400 mt-4">
                 Retrying automatically in <span className="text-surface-200 tabular-nums">{retryState.secondsLeft}s</span>

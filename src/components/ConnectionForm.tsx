@@ -178,7 +178,7 @@ export function ConnectionForm({ connection, groups, onSave, onCancel }: Connect
                 <p className={`text-xs mt-1 ${macInvalid ? 'text-red-400' : 'text-surface-500'}`}>
                   {macInvalid
                     ? 'Not a valid MAC address (expected 12 hex digits).'
-                    : 'When the host does not answer, a wake packet is sent and the connection is retried. Same LAN only.'}
+                    : 'When the host does not answer, a wake packet is sent and the connection is retried. Same LAN only. Leave empty to have it filled in after the first successful connection.'}
                 </p>
               </div>
 
