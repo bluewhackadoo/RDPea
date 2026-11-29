@@ -7,6 +7,8 @@ export interface RdpConnection {
   password: string;
   domain: string;
   gateway: string;
+  /** If set, a Wake-on-LAN packet is sent whenever the host cannot be reached. */
+  macAddress: string;
   width: number;
   height: number;
   /** Negotiate the remote desktop at the session window's exact pixel size (sharp 1:1 rendering). */

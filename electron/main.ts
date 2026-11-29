@@ -6,6 +6,7 @@ import { autoUpdater } from 'electron-updater';
 import { exec } from 'child_process';
 import { RdpClient, RdpClientConfig, PointerUpdate } from './rdp';
 import { installKeyHook, uninstallKeyHook, HookedKeyEvent } from './keyhook';
+import { sendWakeOnLan } from './wol';
 
 const isDev = !app.isPackaged;
 
@@ -564,6 +565,9 @@ async function launchRdpConnection(conn: any): Promise<{ success: boolean; error
     // Forward RDP client log messages to the session window when debug mode is on
     client.on('log', (msg: string) => sendDebugLog(conn.id, msg));
 
+    let tcpUp = false;
+    client.on('connect', () => { tcpUp = true; });
+
     // Forward bitmap frames to session window only (raw Uint8Array, no base64)
     client.on('bitmap', (rects: Array<{ x: number; y: number; width: number; height: number; data: Buffer }>) => {
       const sessionWin = sessionWindows.get(conn.id);
@@ -682,11 +686,17 @@ async function launchRdpConnection(conn: any): Promise<{ success: boolean; error
       if (rdpClients.get(conn.id) !== client) return;
 
       console.error(`RDP error for ${conn.id}:`, err.message);
+      let message = err.message;
+      // Host never answered on TCP, so it may be asleep: wake it and let the auto-retry reconnect
+      if (!tcpUp && conn.macAddress && sendWakeOnLan(conn.macAddress)) {
+        message += ' · Wake-on-LAN packet sent';
+        sendDebugLog(conn.id, `[WOL] Magic packet sent to ${conn.macAddress}`);
+      }
       const sessionWin = sessionWindows.get(conn.id);
       if (sessionWin && !sessionWin.isDestroyed()) {
-        sessionWin.webContents.send('rdp:error', conn.id, err.message);
+        sessionWin.webContents.send('rdp:error', conn.id, message);
       }
-      mainWindow?.webContents.send('rdp:error', conn.id, err.message);
+      mainWindow?.webContents.send('rdp:error', conn.id, message);
     });
 
     // Start connection

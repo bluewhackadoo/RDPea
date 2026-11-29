@@ -20,6 +20,7 @@ export function createDefaultConnection(partial?: Partial<RdpConnection>): RdpCo
     password: '',
     domain: '',
     gateway: '',
+    macAddress: '',
     width: 1920,
     height: 1080,
     fitToWindow: true,
@@ -70,6 +71,7 @@ export function useConnections() {
             if (c.hyperVHost === undefined) c.hyperVHost = '';
             if (c.hyperVVmName === undefined) c.hyperVVmName = '';
             if (c.fitToWindow === undefined) c.fitToWindow = true;
+            if (c.macAddress === undefined) c.macAddress = '';
             return c;
           });
           setConnections(normalized);

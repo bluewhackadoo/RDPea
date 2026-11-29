@@ -40,6 +40,9 @@ export function ConnectionForm({ connection, groups, onSave, onCancel }: Connect
     setForm((prev) => ({ ...prev, [key]: value }));
   };
 
+  // Same rule as electron/wol.ts buildMagicPacket
+  const macInvalid = !!form.macAddress && !/^[0-9a-f]{12}$/i.test(form.macAddress.replace(/[:\-.\s]/g, ''));
+
   const addTag = () => {
     if (newTag.trim() && !form.tags.includes(newTag.trim())) {
       update('tags', [...form.tags, newTag.trim()]);
@@ -161,6 +164,22 @@ export function ConnectionForm({ connection, groups, onSave, onCancel }: Connect
                     className="input-field"
                   />
                 </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-surface-400 mb-1">MAC address (Wake-on-LAN, optional)</label>
+                <input
+                  type="text"
+                  value={form.macAddress}
+                  onChange={(e) => update('macAddress', e.target.value.trim())}
+                  placeholder="00:11:22:AA:BB:CC"
+                  className="input-field"
+                />
+                <p className={`text-xs mt-1 ${macInvalid ? 'text-red-400' : 'text-surface-500'}`}>
+                  {macInvalid
+                    ? 'Not a valid MAC address (expected 12 hex digits).'
+                    : 'When the host does not answer, a wake packet is sent and the connection is retried. Same LAN only.'}
+                </p>
               </div>
 
               {/* Username, Password, Domain */}
