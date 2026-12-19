@@ -98,6 +98,25 @@ const RESIZE_SETTLE_MS = 600;
 // Chromium ignores CSS cursors larger than this
 const MAX_CSS_CURSOR_PX = 128;
 
+// Always-on paint counters, read by the benchmark (electron/bench.ts) via window.__rdpeaPerf.
+// Wall-clock fields are epoch ms so they line up with main-process timestamps. Paint time is the
+// renderer main-thread cost of putImageData + blit; GPU raster and presentation are not included.
+const perf = {
+  epoch: 0, // bumps on connect and on every desktop resize; the counters below restart with it
+  width: 0, height: 0,
+  activatedAt: 0, firstPaintAt: 0, lastPaintAt: 0,
+  flushes: 0, rects: 0, pixels: 0, paintMs: 0, maxPaintMs: 0,
+  latencies: [] as number[], // per flush: ms from the main process sending the oldest rect to it being painted
+};
+(window as any).__rdpeaPerf = perf;
+
+function perfActivated(width: number, height: number): void {
+  Object.assign(perf, {
+    epoch: perf.epoch + 1, width, height, activatedAt: Date.now(), firstPaintAt: 0, lastPaintAt: 0,
+    flushes: 0, rects: 0, pixels: 0, paintMs: 0, maxPaintMs: 0, latencies: [],
+  });
+}
+
 interface CachedPointer {
   width: number;
   height: number;
@@ -161,6 +180,7 @@ export function SessionView() {
 
   // ── Frame rendering with requestAnimationFrame batching ─────────
   const pendingRectsRef = useRef<BitmapRectIPC[]>([]);
+  const pendingSentAtRef = useRef(0); // main-process send time of the oldest unpainted rect
   const rafIdRef = useRef<number>(0);
 
   const getBackCtx = useCallback((width: number, height: number) => {
@@ -380,6 +400,10 @@ export function SessionView() {
 
     const rects = pendingRectsRef.current;
     pendingRectsRef.current = [];
+    const sentAt = pendingSentAtRef.current;
+    pendingSentAtRef.current = 0;
+    const paintStart = performance.now();
+    let pixelCount = 0;
 
     // Union of everything painted this frame → one scaled blit to the screen
     let ux0 = Infinity, uy0 = Infinity, ux1 = -Infinity, uy1 = -Infinity;
@@ -392,6 +416,7 @@ export function SessionView() {
         // Zero-copy: wrap the IPC buffer directly as clamped RGBA
         const pixels = new Uint8ClampedArray(src.buffer as ArrayBuffer, src.byteOffset, needed);
         bctx.putImageData(new ImageData(pixels, rect.width, rect.height), rect.x, rect.y);
+        pixelCount += rect.width * rect.height;
         if (rect.x < ux0) ux0 = rect.x;
         if (rect.y < uy0) uy0 = rect.y;
         if (rect.x + rect.width > ux1) ux1 = rect.x + rect.width;
@@ -401,6 +426,15 @@ export function SessionView() {
       }
     }
     if (ux1 > ux0 && uy1 > uy0) blit(ux0, uy0, ux1 - ux0, uy1 - uy0);
+
+    const paintMs = performance.now() - paintStart;
+    const now = Date.now();
+    perf.flushes++; perf.rects += rects.length; perf.pixels += pixelCount;
+    perf.paintMs += paintMs;
+    if (paintMs > perf.maxPaintMs) perf.maxPaintMs = paintMs;
+    if (!perf.firstPaintAt) perf.firstPaintAt = now;
+    perf.lastPaintAt = now;
+    if (sentAt && perf.latencies.length < 5000) perf.latencies.push(now - sentAt);
   }, [getBackCtx, blit]);
 
   // Keep the viewport laid out: on connect, on resolution change, on window resize, on DPI change
@@ -426,8 +460,9 @@ export function SessionView() {
     };
   }, [isConnected, canvasSize, layoutViewport, applyCurrentPointer]);
 
-  const renderFrame = useCallback((rects: BitmapRectIPC[]) => {
+  const renderFrame = useCallback((rects: BitmapRectIPC[], sentAt?: number) => {
     // Accumulate rects and schedule a single paint on next animation frame
+    if (sentAt && !pendingSentAtRef.current) pendingSentAtRef.current = sentAt;
     const pending = pendingRectsRef.current;
     for (let i = 0; i < rects.length; i++) pending.push(rects[i]);
     if (!rafIdRef.current) {
@@ -500,8 +535,8 @@ export function SessionView() {
   useEffect(() => {
     if (!connectionId || !window.rdpea) return;
 
-    const unsubFrame = window.rdpea.onFrame((id, rects) => {
-      if (id === connectionId) renderFrame(rects);
+    const unsubFrame = window.rdpea.onFrame((id, rects, sentAt) => {
+      if (id === connectionId) renderFrame(rects, sentAt);
     });
     const unsubAudio = window.rdpea.onAudio((id, audioData) => {
       if (id === connectionId) playAudio(audioData);
@@ -522,6 +557,7 @@ export function SessionView() {
           canvasSizeRef.current = { width: info.width, height: info.height };
           setCanvasSize({ width: info.width, height: info.height });
         }
+        perfActivated(info?.width || canvasSizeRef.current.width, info?.height || canvasSizeRef.current.height);
       }
     });
     const unsubResized = window.rdpea.onResized((id, size) => {
@@ -529,6 +565,7 @@ export function SessionView() {
         lastRequestedSizeRef.current = null;
         canvasSizeRef.current = { width: size.width, height: size.height };
         setCanvasSize({ width: size.width, height: size.height });
+        perfActivated(size.width, size.height);
       }
     });
     const unsubPointer = window.rdpea.onPointer((id, upd) => {
@@ -558,6 +595,9 @@ export function SessionView() {
       setDebugOpen(enabled);
       if (connectionId) window.rdpea?.setDebug(connectionId, enabled);
     });
+
+    // Every listener above is attached: main can now deliver what it held while this page loaded
+    window.rdpea.sessionListening(connectionId);
 
     // Check initial status (window may have been opened for a session that is already live)
     window.rdpea.getStatus(connectionId).then((connected) => {

@@ -7,8 +7,17 @@ import { exec } from 'child_process';
 import { RdpClient, RdpClientConfig, PointerUpdate } from './rdp';
 import { installKeyHook, uninstallKeyHook, HookedKeyEvent } from './keyhook';
 import { sendWakeOnLan, lookupMac } from './wol';
+import { runBench } from './bench';
 
 const isDev = !app.isPackaged;
+// The benchmark (bench/) runs the built renderer from dist/, not the Vite dev server
+const useDevServer = isDev && !process.env.RDPEA_BENCH;
+if (process.env.RDPEA_BENCH) {
+  // A benchmark window that opens behind other windows would otherwise get no animation frames
+  app.commandLine.appendSwitch('disable-features', 'CalculateNativeWinOcclusion');
+  app.commandLine.appendSwitch('disable-backgrounding-occluded-windows');
+  app.commandLine.appendSwitch('disable-renderer-backgrounding');
+}
 
 let mainWindow: BrowserWindow | null = null;
 let tray: Tray | null = null;
@@ -137,7 +146,7 @@ function createMainWindow() {
     show: false,
   });
 
-  if (isDev) {
+  if (useDevServer) {
     mainWindow.loadURL('http://localhost:5173');
   } else {
     mainWindow.loadFile(path.join(__dirname, '../dist/index.html'));
@@ -153,6 +162,24 @@ function createMainWindow() {
 }
 
 // ── Session Window (per connection) ──────────────────────────────────
+// A session page takes a few hundred ms to load and a nearby server can be ready sooner. Anything
+// sent before the renderer has subscribed would be lost (desktop size, the first frames), so
+// messages are held until the page reports that it is listening.
+const sessionListening = new Set<string>();
+const sessionBacklog = new Map<string, Array<[string, any[]]>>();
+
+function sendToSession(connectionId: string, channel: string, ...args: any[]): void {
+  const win = sessionWindows.get(connectionId);
+  if (!win || win.isDestroyed()) return;
+  if (sessionListening.has(connectionId)) {
+    win.webContents.send(channel, connectionId, ...args);
+    return;
+  }
+  let backlog = sessionBacklog.get(connectionId);
+  if (!backlog) sessionBacklog.set(connectionId, (backlog = []));
+  backlog.push([channel, args]);
+}
+
 const SESSION_TOOLBAR_HEIGHT = 40; // matches h-10 in SessionView toolbar
 const RDP_MIN_DIMENSION = 200;
 const RDP_MAX_DIMENSION = 8192;
@@ -189,7 +216,7 @@ function createSessionWindow(connectionId: string, connectionName: string, rdpWi
     },
   });
 
-  if (isDev) {
+  if (useDevServer) {
     sessionWin.loadURL(`http://localhost:5173/#/session/${connectionId}`);
   } else {
     sessionWin.loadFile(path.join(__dirname, '../dist/index.html'), {
@@ -215,6 +242,8 @@ function createSessionWindow(connectionId: string, connectionName: string, rdpWi
   sessionWin.on('closed', () => {
     if (focusedSessionId === connectionId) focusedSessionId = null;
     hookForwardedKeys.delete(connectionId);
+    sessionListening.delete(connectionId);
+    sessionBacklog.delete(connectionId);
     sessionWindows.delete(connectionId);
     terminateRdpClient(connectionId);
     // Notify main window so it updates connection status
@@ -590,7 +619,9 @@ async function launchRdpConnection(conn: any): Promise<{ success: boolean; error
           x: r.x, y: r.y, width: r.width, height: r.height,
           data: new Uint8Array(r.data.buffer, r.data.byteOffset, r.data.byteLength),
         }));
-        sessionWin.webContents.send('rdp:frame', conn.id, frames);
+        const t = performance.now();
+        sendToSession(conn.id, 'rdp:frame', frames, Date.now()); // send time lets the renderer measure latency
+        client.stats.ipcSendMs += performance.now() - t;
       }
     });
 
@@ -598,7 +629,7 @@ async function launchRdpConnection(conn: any): Promise<{ success: boolean; error
     client.on('audio', (pcmData: Buffer, format: any) => {
       const sessionWin = sessionWindows.get(conn.id);
       if (sessionWin && !sessionWin.isDestroyed()) {
-        sessionWin.webContents.send('rdp:audio', conn.id, {
+        sendToSession(conn.id, 'rdp:audio', {
           data: new Uint8Array(pcmData.buffer, pcmData.byteOffset, pcmData.byteLength),
           channels: format.nChannels,
           sampleRate: format.nSamplesPerSec,
@@ -621,7 +652,7 @@ async function launchRdpConnection(conn: any): Promise<{ success: boolean; error
       if (!sessionWin || sessionWin.isDestroyed()) return;
       if (upd.kind === 'new') {
         const img = upd.image;
-        sessionWin.webContents.send('rdp:pointer', conn.id, {
+        sendToSession(conn.id, 'rdp:pointer', {
           kind: 'new',
           cacheIndex: img.cacheIndex,
           hotX: img.hotX, hotY: img.hotY,
@@ -629,7 +660,7 @@ async function launchRdpConnection(conn: any): Promise<{ success: boolean; error
           data: new Uint8Array(img.rgba.buffer, img.rgba.byteOffset, img.rgba.byteLength),
         });
       } else if (upd.kind !== 'position') {
-        sessionWin.webContents.send('rdp:pointer', conn.id, upd);
+        sendToSession(conn.id, 'rdp:pointer', upd);
       }
     });
 
@@ -638,7 +669,7 @@ async function launchRdpConnection(conn: any): Promise<{ success: boolean; error
       sendDebugLog(conn.id, `[Display] Desktop resized to ${size.width}x${size.height}`);
       const sessionWin = sessionWindows.get(conn.id);
       if (sessionWin && !sessionWin.isDestroyed()) {
-        sessionWin.webContents.send('rdp:resized', conn.id, size);
+        sendToSession(conn.id, 'rdp:resized', size);
       }
     });
 
@@ -650,7 +681,7 @@ async function launchRdpConnection(conn: any): Promise<{ success: boolean; error
       const sessionWin = sessionWindows.get(conn.id);
       if (sessionWin && !sessionWin.isDestroyed()) {
         const size = client.getDesktopSize();
-        sessionWin.webContents.send('rdp:connected', conn.id, {
+        sendToSession(conn.id, 'rdp:connected', {
           width: size.width,
           height: size.height,
           dynamicResize: dynamicResizeConnections.has(conn.id),
@@ -695,7 +726,7 @@ async function launchRdpConnection(conn: any): Promise<{ success: boolean; error
       }
       const sessionWin = sessionWindows.get(conn.id);
       if (sessionWin && !sessionWin.isDestroyed()) {
-        sessionWin.webContents.send('rdp:disconnected', conn.id);
+        sendToSession(conn.id, 'rdp:disconnected');
       }
       mainWindow?.webContents.send('rdp:disconnected', conn.id);
     });
@@ -714,7 +745,7 @@ async function launchRdpConnection(conn: any): Promise<{ success: boolean; error
       }
       const sessionWin = sessionWindows.get(conn.id);
       if (sessionWin && !sessionWin.isDestroyed()) {
-        sessionWin.webContents.send('rdp:error', conn.id, err.message, wolMac);
+        sendToSession(conn.id, 'rdp:error', err.message, wolMac);
       }
       mainWindow?.webContents.send('rdp:error', conn.id, err.message);
     });
@@ -782,6 +813,15 @@ function registerIpcHandlers() {
   ipcMain.handle('rdp:disconnect', (_event, connectionId: string) => {
     terminateRdpClient(connectionId);
     return true;
+  });
+
+  // A session page has attached its listeners: deliver what was held for it, in order
+  ipcMain.on('session:listening', (event, connectionId: string) => {
+    const win = sessionWindows.get(connectionId);
+    if (!win || win.isDestroyed() || win.webContents !== event.sender) return;
+    sessionListening.add(connectionId);
+    for (const [channel, args] of sessionBacklog.get(connectionId) || []) win.webContents.send(channel, connectionId, ...args);
+    sessionBacklog.delete(connectionId);
   });
 
   ipcMain.handle('rdp:status', (_event, connectionId: string) => {
@@ -995,6 +1035,18 @@ app.whenReady().then(() => {
   createMainWindow();
   setupAutoUpdater();
   installKeyHook(handleHookedKey);
+
+  if (process.env.RDPEA_BENCH) {
+    runBench({
+      launch: launchRdpConnection,
+      loadConnections,
+      client: (id) => rdpClients.get(id),
+      window: (id) => sessionWindows.get(id),
+      openWindow: createSessionWindow,
+      desktopSize: measureSessionDesktopSize,
+      send: sendToSession,
+    });
+  }
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createMainWindow();

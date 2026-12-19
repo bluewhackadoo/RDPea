@@ -54,7 +54,22 @@ export class RdpClient extends EventEmitter {
   private desktopHeight: number;
   private dynvcState = dynvc.createDynvcState();
   private pendingResize: { width: number; height: number } | null = null;
-  private phase: 'x224' | 'nla' | 'mcs' | 'security' | 'licensing' | 'active' | 'data' = 'x224';
+  /** Benchmark counters (see bench/). Times are ms since connect() was called; startedAt is epoch ms. */
+  readonly stats = {
+    startedAt: 0,
+    tcp: 0,
+    phases: {} as Record<string, number>, // first entry into each protocol phase
+    firstBitmap: 0,
+    activations: [] as number[],          // every Demand Active: [0] is "ready", later ones follow resizes
+    decodeMs: 0, rects: 0, pixels: 0, wireBytes: 0,
+    ipcSendMs: 0,                         // time spent handing frames to the renderer, added by the host process
+  };
+  private t0 = 0;
+  private elapsed(): number { return performance.now() - this.t0; }
+
+  private _phase: 'x224' | 'nla' | 'mcs' | 'security' | 'licensing' | 'active' | 'data' = 'x224';
+  private get phase() { return this._phase; }
+  private set phase(p) { this._phase = p; this.stats.phases[p] ??= this.elapsed(); }
 
   // NLA state
   private nlaStep = 0;
@@ -140,11 +155,13 @@ export class RdpClient extends EventEmitter {
 
   async connect(): Promise<void> {
     try {
+      this.t0 = performance.now();
+      this.stats.startedAt = Date.now();
       this.log(`Connecting to ${this.config.host}:${this.config.port} (security=${this.config.security})`);
 
       // Set up transport event handlers
-      this.transport.on('packet', (data: Buffer) => this.onPacket(data));
-      this.transport.on('fastpath', (data: Buffer) => this.onFastPath(data));
+      this.transport.on('packet', (data: Buffer) => { this.stats.wireBytes += data.length; this.onPacket(data); });
+      this.transport.on('fastpath', (data: Buffer) => { this.stats.wireBytes += data.length; this.onFastPath(data); });
       this.transport.on('credssp', (data: Buffer) => this.onCredSSP(data));
       this.transport.on('error', (err: Error) => {
         this.logError('Transport error:', err.message);
@@ -158,6 +175,7 @@ export class RdpClient extends EventEmitter {
 
       // Connect TCP
       await this.transport.connect(this.config.host, this.config.port);
+      this.stats.tcp = this.elapsed();
       this.log('TCP connected');
       this.emit('connect');
 
@@ -721,6 +739,7 @@ export class RdpClient extends EventEmitter {
     this.phase = 'data';
     this.connected = true;
     this.activated = true;
+    this.stats.activations.push(this.elapsed());
 
     if (!this.everActivated) {
       this.everActivated = true;
@@ -962,21 +981,30 @@ export class RdpClient extends EventEmitter {
     const r = new BufferReader(data);
     const updateType = r.readUInt16LE();
 
-    if (updateType === types.UpdateType.BITMAP) {
-      const rects = bitmap.parseBitmapUpdateData(data);
-      const processedRects = rects.map(rect => {
-        let pixelData: Buffer;
-        const bw = rect.bitmapWidth, bh = rect.bitmapHeight;
-        if (rect.isCompressed) {
-          const decompressed = bitmap.decompressBitmap(rect.data, bw, bh, rect.bitsPerPixel);
-          pixelData = bitmap.bitmapToRGBA(decompressed, rect.width, rect.height, rect.bitsPerPixel, bw, bh);
-        } else {
-          pixelData = bitmap.bitmapToRGBA(rect.data, rect.width, rect.height, rect.bitsPerPixel, bw, bh);
-        }
-        return { x: rect.x, y: rect.y, width: rect.width, height: rect.height, data: pixelData };
-      });
-      this.emit('bitmap', processedRects);
-    }
+    if (updateType === types.UpdateType.BITMAP) this.decodeBitmapUpdate(data);
+  }
+
+  // Decode one bitmap update (slow-path and fast-path carry the same payload) and emit it as RGBA rects
+  private decodeBitmapUpdate(data: Buffer): void {
+    if (this.listenerCount('rawBitmap')) this.emit('rawBitmap', data); // benchmark recording
+    const t = performance.now();
+    const rects = bitmap.parseBitmapUpdateData(data);
+    const processedRects = rects.map(rect => {
+      let pixelData: Buffer;
+      const bw = rect.bitmapWidth, bh = rect.bitmapHeight;
+      if (rect.isCompressed) {
+        const decompressed = bitmap.decompressBitmap(rect.data, bw, bh, rect.bitsPerPixel);
+        pixelData = bitmap.bitmapToRGBA(decompressed, rect.width, rect.height, rect.bitsPerPixel, bw, bh);
+      } else {
+        pixelData = bitmap.bitmapToRGBA(rect.data, rect.width, rect.height, rect.bitsPerPixel, bw, bh);
+      }
+      this.stats.pixels += rect.width * rect.height;
+      return { x: rect.x, y: rect.y, width: rect.width, height: rect.height, data: pixelData };
+    });
+    this.stats.decodeMs += performance.now() - t;
+    this.stats.rects += rects.length;
+    if (!this.stats.firstBitmap) this.stats.firstBitmap = this.elapsed();
+    this.emit('bitmap', processedRects);
   }
 
   private handleErrorInfo(data: Buffer): void {
@@ -1040,19 +1068,7 @@ export class RdpClient extends EventEmitter {
         // FASTPATH_UPDATETYPE_ORDERS
       } else if (updateCode === 0x01) {
         // FASTPATH_UPDATETYPE_BITMAP
-        const rects = bitmap.parseBitmapUpdateData(updateData);
-        const processedRects = rects.map(rect => {
-          let pixelData: Buffer;
-          const bw = rect.bitmapWidth, bh = rect.bitmapHeight;
-          if (rect.isCompressed) {
-            const decompressed = bitmap.decompressBitmap(rect.data, bw, bh, rect.bitsPerPixel);
-            pixelData = bitmap.bitmapToRGBA(decompressed, rect.width, rect.height, rect.bitsPerPixel, bw, bh);
-          } else {
-            pixelData = bitmap.bitmapToRGBA(rect.data, rect.width, rect.height, rect.bitsPerPixel, bw, bh);
-          }
-          return { x: rect.x, y: rect.y, width: rect.width, height: rect.height, data: pixelData };
-        });
-        this.emit('bitmap', processedRects);
+        this.decodeBitmapUpdate(updateData);
       } else if (pointer.isFastPathPointerUpdate(updateCode)) {
         try {
           const upd = pointer.parseFastPathPointerUpdate(updateCode, updateData);

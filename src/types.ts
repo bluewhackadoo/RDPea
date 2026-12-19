@@ -99,6 +99,7 @@ declare global {
       connect: (connection: RdpConnection) => Promise<{ success: boolean; error?: string }>;
       disconnect: (connectionId: string) => Promise<boolean>;
       getStatus: (connectionId: string) => Promise<boolean>;
+      sessionListening: (connectionId: string) => void;
       sendKeyboard: (connectionId: string, type: 'keydown' | 'keyup', scanCode: number, extended: boolean) => void;
       sendMouse: (connectionId: string, type: string, x: number, y: number, button?: string, wheelDelta?: number) => void;
       setDebug: (connectionId: string, enabled: boolean) => void;
@@ -111,7 +112,7 @@ declare global {
       startHyperV: (host: string, vmName: string) => Promise<{ success: boolean; state?: string; error?: string }>;
       openSessionWindow: (connectionId: string, connectionName: string) => void;
       onDebugLog: (callback: (connectionId: string, message: string) => void) => () => void;
-      onFrame: (callback: (connectionId: string, rects: BitmapRectIPC[]) => void) => () => void;
+      onFrame: (callback: (connectionId: string, rects: BitmapRectIPC[], sentAt?: number) => void) => () => void;
       onAudio: (callback: (connectionId: string, audioData: AudioDataIPC) => void) => () => void;
       onConnected: (callback: (connectionId: string, info?: SessionInfoIPC) => void) => () => void;
       onResized: (callback: (connectionId: string, size: { width: number; height: number }) => void) => () => void;

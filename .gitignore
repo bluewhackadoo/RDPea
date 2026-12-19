@@ -22,3 +22,8 @@ certs/
 
 CODE_SIGNING.md
 DISTRIBUTION.md
+
+# Benchmark output (recordings contain remote screen content)
+bench/.out/
+bench/results/
+bench/recordings/

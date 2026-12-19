@@ -15,6 +15,7 @@ contextBridge.exposeInMainWorld('rdpea', {
   connect: (connection: any) => ipcRenderer.invoke('rdp:connect', connection),
   disconnect: (connectionId: string) => ipcRenderer.invoke('rdp:disconnect', connectionId),
   getStatus: (connectionId: string) => ipcRenderer.invoke('rdp:status', connectionId),
+  sessionListening: (connectionId: string) => ipcRenderer.send('session:listening', connectionId),
 
   // Input forwarding (renderer → main → RDP server)
   sendKeyboard: (connectionId: string, type: 'keydown' | 'keyup', scanCode: number, extended: boolean) =>
@@ -52,8 +53,8 @@ contextBridge.exposeInMainWorld('rdpea', {
     ipcRenderer.on('rdp:debug-log', handler);
     return () => ipcRenderer.removeListener('rdp:debug-log', handler);
   },
-  onFrame: (callback: (connectionId: string, rects: any[]) => void) => {
-    const handler = (_event: any, connectionId: string, rects: any[]) => callback(connectionId, rects);
+  onFrame: (callback: (connectionId: string, rects: any[], sentAt?: number) => void) => {
+    const handler = (_event: any, connectionId: string, rects: any[], sentAt?: number) => callback(connectionId, rects, sentAt);
     ipcRenderer.on('rdp:frame', handler);
     return () => ipcRenderer.removeListener('rdp:frame', handler);
   },

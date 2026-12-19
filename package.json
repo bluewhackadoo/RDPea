@@ -15,7 +15,8 @@
     "electron:dev": "bunx --bun concurrently \"bunx --bun vite\" \"bunx wait-on http://localhost:5173 && bunx electron .\"",
     "electron:build": "bun run generate-icons && bunx --bun vite build && bunx electron-builder",
     "generate-icons": "bun scripts/svg-to-icon.js",
-    "test": "bun test tests"
+    "test": "bun test tests",
+    "bench": "bun bench/run.ts"
   },
   "dependencies": {
     "electron-updater": "^6.8.3",
