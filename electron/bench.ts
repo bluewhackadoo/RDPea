@@ -6,6 +6,7 @@
 import { app, BrowserWindow, screen } from 'electron';
 import fs from 'fs';
 import type { RdpClient } from './rdp';
+import * as bitmap from './rdp/bitmap';
 
 export interface BenchHost {
   launch(conn: any): Promise<{ success: boolean; error?: string }>;
@@ -78,37 +79,43 @@ async function runSynthetic(host: BenchHost): Promise<any> {
 
   // Regression check: a server that is ready before the page has loaded must not lose its first messages
   host.send(ID, 'rdp:connected', { width: size.width, height: size.height });
-  host.send(ID, 'rdp:frame', [{ x: 0, y: 0, width: 64, height: 64, data: new Uint8Array(64 * 64 * 4) }], Date.now());
+  host.send(ID, 'rdp:frame', { data: new Uint8Array(64 * 64 * 4), rects: [{ x: 0, y: 0, width: 64, height: 64, offset: 0 }] }, Date.now());
   await new Promise<void>((r) => win.webContents.once('did-finish-load', () => r()));
   await sleep(500);
   const early = await rendererPerf(win);
   const earlyDelivery = early?.epoch === 1 && early?.flushes >= 1;
 
   const TILE = 64, RECTS_PER_MESSAGE = 32;
-  const tile = new Uint8Array(TILE * TILE * 4);
-  for (let i = 0; i < tile.length; i++) tile[i] = (i & 3) === 3 ? 255 : (i * 2654435761) >>> 24;
-
-  // Messages that repaint the region (x0,y0)-(x1,y1) once, tiled like a server's bitmap update burst
+  // Messages that repaint the region (x0,y0)-(x1,y1) once, tiled like a server's bitmap update burst.
+  // Same shape as a decoded update: one RGBA buffer per message plus the rects that slice it.
   const frameMessages = (x0: number, y0: number, x1: number, y1: number) => {
-    const messages: any[][] = [];
-    let current: any[] = [];
+    const messages: any[] = [];
+    let rects: any[] = [], bytes = 0;
+    const flush = () => {
+      if (!rects.length) return;
+      const data = new Uint8Array(bytes);
+      for (let i = 0; i < data.length; i++) data[i] = (i & 3) === 3 ? 255 : (i * 2654435761) >>> 24;
+      messages.push({ data, rects });
+      rects = []; bytes = 0;
+    };
     for (let y = y0; y < y1; y += TILE) {
       for (let x = x0; x < x1; x += TILE) {
         const width = Math.min(TILE, x1 - x), height = Math.min(TILE, y1 - y);
-        current.push({ x, y, width, height, data: tile.subarray(0, width * height * 4) });
-        if (current.length === RECTS_PER_MESSAGE) { messages.push(current); current = []; }
+        rects.push({ x, y, width, height, offset: bytes });
+        bytes += width * height * 4;
+        if (rects.length === RECTS_PER_MESSAGE) flush();
       }
     }
-    if (current.length) messages.push(current);
+    flush();
     return messages;
   };
 
   const lag = lagMonitor();
   let sendMs = 0;
-  const send = (messages: any[][]) => {
-    for (const rects of messages) {
+  const send = (messages: any[]) => {
+    for (const message of messages) {
       const t = performance.now();
-      host.send(ID, 'rdp:frame', rects, Date.now());
+      host.send(ID, 'rdp:frame', message, Date.now());
       sendMs += performance.now() - t;
     }
   };
@@ -146,11 +153,46 @@ async function runSynthetic(host: BenchHost): Promise<any> {
   };
 
   // Three rounds, median by throughput: a single round swings by about 10% with scheduler noise
-  const floodMedian = async () => {
+  const median3 = async (round: () => Promise<any>) => {
     const rounds: any[] = [];
-    for (let i = 0; i < 3; i++) { await activate(); rounds.push(await flood(100)); }
+    for (let i = 0; i < 3; i++) { await activate(); rounds.push(await round()); }
     const ok = rounds.filter((r) => !r.error).sort((a, b) => a.throughputMPs - b.throughputMPs);
     return ok.length ? ok[ok.length >> 1] : rounds[0];
+  };
+  const floodMedian = () => median3(() => flood(100));
+
+  // Recorded server traffic through the app's own decoder, IPC and canvas path: the closest thing
+  // to a live session that needs no server. Uses whichever decoder the app would (RDPEA_CODEC=js forces JS).
+  const replay = async (updates: Buffer[]) => {
+    const mpPerPass = updates.reduce((n, u) => n + bitmap.parseBitmapUpdateData(u).reduce((m, r) => m + r.width * r.height, 0), 0) / 1e6;
+    const passes = Math.max(1, Math.ceil(120 / mpPerPass));
+    let decodeMs = 0, sent = 0;
+    const start = Date.now();
+    for (let p = 0; p < passes; p++) {
+      for (const update of updates) {
+        const t = performance.now();
+        const frame = bitmap.decodeBitmapUpdate(update);
+        decodeMs += performance.now() - t;
+        send([{ data: new Uint8Array(frame.data.buffer, frame.data.byteOffset, frame.data.byteLength), rects: frame.rects }]);
+        sent += frame.data.length / 4;
+      }
+      await new Promise<void>((r) => setImmediate(r));
+      while ((sent - ((await rendererPerf(win))?.pixels ?? 0)) / 1e6 > 15) await sleep(2); // backpressure, as in flood
+    }
+    const mp = sent / 1e6;
+    const q = await settled(win, (r) => r.flushes > 0 && r.pixels >= sent * 0.999, 60000);
+    if (!q) return { error: 'timeout waiting for the renderer to paint the replay', ...(await diagnose(win)) };
+    return {
+      megapixels: round(mp, 2), updates: updates.length * passes,
+      firstPaintMs: q.firstPaintAt - start, // first decoded update to first pixels: main-to-renderer latency under load
+      wallMs: q.lastPaintAt - start,
+      throughputMPs: round(mp / ((q.lastPaintAt - start) / 1000)),
+      decodeMsPerMP: round(decodeMs / mp, 2),
+      ipcSendMsPerMP: round(sendMs / mp, 2),
+      paintMsPerMP: round(q.paintMs / mp, 2),
+      maxPaintMs: round(q.maxPaintMs),
+      maxMainLagMs: lag.take(),
+    };
   };
 
   const result: any = { desktop: `${size.width}x${size.height}`, scaleFactor: screen.getPrimaryDisplay().scaleFactor, earlyDelivery };
@@ -177,6 +219,16 @@ async function runSynthetic(host: BenchHost): Promise<any> {
   win.setContentSize(1024, 640 + TOOLBAR);
   await sleep(600);
   result.floodScaled = await floodMedian();
+
+  const recording = env('RECORDING');
+  if (recording && fs.existsSync(recording)) {
+    const file = fs.readFileSync(recording);
+    const updates: Buffer[] = [];
+    for (let o = 0; o + 4 <= file.length;) { const len = file.readUInt32LE(o); updates.push(file.subarray(o + 4, o + 4 + len)); o += 4 + len; }
+    win.setContentSize(1280, 720 + TOOLBAR);
+    await sleep(600);
+    result.replay = await median3(() => replay(updates));
+  }
 
   lag.stop();
   return result;
@@ -227,7 +279,12 @@ async function runLive(host: BenchHost): Promise<any> {
         decodeMs: round(s.decodeMs), ipcSendMs: round(s.ipcSendMs), paintMs: round(p.paintMs),
         decodeMsPerMP: round(s.decodeMs / (s.pixels / 1e6 || 1), 2),
         wireKB: Math.round(s.wireBytes / 1024), rects: s.rects, maxMainLagMs: lag.take(),
+        // More than one activation here means the desktop was re-negotiated during connect (each one repaints everything)
+        activationsMs: s.activations.map((a) => round(a)), rendererEpoch: p.epoch,
       };
+
+      // One picture of what was painted, for checking by eye that the decoder and the page agree
+      if (env('SCREENSHOT') && i === 1) fs.writeFileSync(env('SCREENSHOT'), (await win.webContents.capturePage()).toPNG());
 
       // Resizing needs the server's Display Control channel, which some servers open late
       for (const deadline = Date.now() + 45000; !client.supportsDynamicResize() && Date.now() < deadline && !error;) await sleep(100);

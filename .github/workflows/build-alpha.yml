@@ -83,6 +83,9 @@ jobs:
       - name: Generate icons
         run: bun run generate-icons
 
+      - name: Build native codec
+        run: cargo build --release --manifest-path native/rdpea-codec/Cargo.toml
+
       - name: Build & publish
         run: bunx --bun vite build && bunx electron-builder --win --publish always
         env:

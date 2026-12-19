@@ -2,6 +2,7 @@
 // Implements RLE decompression for 15/16/24/32 bpp bitmaps
 import { BufferReader } from './bufferReader';
 import { BitmapRect } from './types';
+import { nativeCodecLoaded, nativeDecode16 } from './nativeCodec';
 
 // Decompress an RLE-compressed RDP bitmap
 export function decompressBitmap(
@@ -103,6 +104,38 @@ export function bitmapToRGBA(
     }
   }
   return rgba;
+}
+
+/** One decoded update: every rect's top-down RGBA pixels live in `data` at `offset`. */
+export interface RgbaFrame {
+  data: Buffer;
+  rects: Array<{ x: number; y: number; width: number; height: number; offset: number }>;
+}
+
+/**
+ * Decode one bitmap update PDU. All rects go into a single buffer: allocating one per rect cost
+ * more than decoding it, and the buffer must cross IPC as one object (Electron serialises the whole
+ * backing buffer for every view into it, so per-rect views of a shared buffer are ruinous).
+ */
+export function decodeBitmapUpdate(update: Buffer): RgbaFrame {
+  const parsed = parseBitmapUpdateData(update).filter((r) => r.width > 0 && r.height > 0);
+  let total = 0;
+  for (const r of parsed) total += r.width * r.height * 4;
+  const data = Buffer.alloc(total);
+  const useNative = nativeCodecLoaded();
+  let offset = 0;
+  const rects = parsed.map((rect) => {
+    const bw = rect.bitmapWidth, bh = rect.bitmapHeight;
+    const out = data.subarray(offset, offset + rect.width * rect.height * 4);
+    if (!(useNative && rect.bitsPerPixel === 16 && nativeDecode16(rect.isCompressed, rect.data, bw, bh, rect.width, rect.height, out))) {
+      const pixels = rect.isCompressed ? decompressBitmap(rect.data, bw, bh, rect.bitsPerPixel) : rect.data;
+      bitmapToRGBA(pixels, rect.width, rect.height, rect.bitsPerPixel, bw, bh).copy(out);
+    }
+    const entry = { x: rect.x, y: rect.y, width: rect.width, height: rect.height, offset };
+    offset += out.length;
+    return entry;
+  });
+  return { data, rects };
 }
 
 // Parse bitmap update PDU and extract bitmap rectangles

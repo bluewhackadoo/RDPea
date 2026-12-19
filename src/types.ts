@@ -51,12 +51,10 @@ export interface AppState {
   selectedGroup: string | null;
 }
 
-export interface BitmapRectIPC {
-  x: number;
-  y: number;
-  width: number;
-  height: number;
-  data: Uint8Array; // raw RGBA pixels
+/** One screen update: every rect's RGBA pixels are in `data`, starting at the rect's `offset`. */
+export interface FrameIPC {
+  data: Uint8Array;
+  rects: Array<{ x: number; y: number; width: number; height: number; offset: number }>;
 }
 
 export interface AudioDataIPC {
@@ -112,7 +110,7 @@ declare global {
       startHyperV: (host: string, vmName: string) => Promise<{ success: boolean; state?: string; error?: string }>;
       openSessionWindow: (connectionId: string, connectionName: string) => void;
       onDebugLog: (callback: (connectionId: string, message: string) => void) => () => void;
-      onFrame: (callback: (connectionId: string, rects: BitmapRectIPC[], sentAt?: number) => void) => () => void;
+      onFrame: (callback: (connectionId: string, frame: FrameIPC, sentAt?: number) => void) => () => void;
       onAudio: (callback: (connectionId: string, audioData: AudioDataIPC) => void) => () => void;
       onConnected: (callback: (connectionId: string, info?: SessionInfoIPC) => void) => () => void;
       onResized: (callback: (connectionId: string, size: { width: number; height: number }) => void) => () => void;

@@ -1,12 +1,16 @@
-// Decode benchmark: replays bitmap updates through the main-process decoder
-// (parse → RLE decompress → RGBA convert) and reports megapixels per second.
-// bench/run.ts bundles this and runs it under Electron's Node, i.e. the same V8 as the app.
+// Decode benchmark: replays bitmap updates through the main-process decoder and reports
+// megapixels per second. bench/run.ts bundles this and runs it under Electron's Node, i.e. the
+// same V8 as the app.
 //
-// Input: a recording made by a live run (bench/recordings/*.bin, real server traffic), or,
-// when none exists, generated uncompressed 16-bpp tiles. The generated set never touches the
-// RLE decompressor, so only a recording gives the full picture.
+// Input: a recording made by a live run (bench/recordings/*.bin, real server traffic), or, when
+// none exists, generated uncompressed 16-bpp tiles (which never reach the RLE decompressor).
+//
+// Reports: the product path (native codec when it loads, else JS), the JS decoder stage by stage,
+// each native colour-conversion kernel, and a correctness gate: native output must equal JS output
+// byte for byte on the recording and on fuzzed streams.
 import fs from 'fs';
 import * as bitmap from '../electron/rdp/bitmap';
+import { nativeCodecLoaded, nativeDecode16, setNativeKernel } from '../electron/rdp/nativeCodec';
 
 function loadRecording(path: string): Buffer[] {
   const file = fs.readFileSync(path);
@@ -45,11 +49,33 @@ function synthesize(): Buffer[] {
 
 const recording = process.argv[2];
 const updates = recording ? loadRecording(recording) : synthesize();
+const allRects = updates.flatMap((u) => bitmap.parseBitmapUpdateData(u));
+const megapixelsPerPass = allRects.reduce((n, r) => n + r.width * r.height, 0) / 1e6;
+const r2 = (n: number) => Math.round(n * 100) / 100;
 
+// Megapixels per second: median of five one-second rounds, after a warm-up
+function rate(pass: () => void): number {
+  pass(); pass();
+  const rounds: number[] = [];
+  for (let i = 0; i < 5; i++) {
+    const start = performance.now();
+    let passes = 0;
+    do { pass(); passes++; } while (performance.now() - start < 1000);
+    rounds.push((megapixelsPerPass * passes) / ((performance.now() - start) / 1000));
+  }
+  return Math.round(rounds.sort((a, b) => a - b)[2]);
+}
+
+const jsDecode = (r: (typeof allRects)[number]) =>
+  bitmap.bitmapToRGBA(r.isCompressed ? bitmap.decompressBitmap(r.data, r.bitmapWidth, r.bitmapHeight, r.bitsPerPixel) : r.data,
+    r.width, r.height, r.bitsPerPixel, r.bitmapWidth, r.bitmapHeight);
+
+// ── the path the app takes ──
+const product = rate(() => { for (const u of updates) bitmap.decodeBitmapUpdate(u); });
+
+// ── the JS decoder, stage by stage (the only decoder off Windows) ──
 const stage = { parse: 0, decompress: 0, convert: 0 };
-let pixels = 0, compressedRects = 0, rectCount = 0;
-
-function pass(): void {
+const js = rate(() => {
   for (const update of updates) {
     let t = performance.now();
     const rects = bitmap.parseBitmapUpdateData(update);
@@ -60,41 +86,65 @@ function pass(): void {
         t = performance.now();
         data = bitmap.decompressBitmap(rect.data, rect.bitmapWidth, rect.bitmapHeight, rect.bitsPerPixel);
         stage.decompress += performance.now() - t;
-        compressedRects++;
       }
       t = performance.now();
       bitmap.bitmapToRGBA(data, rect.width, rect.height, rect.bitsPerPixel, rect.bitmapWidth, rect.bitmapHeight);
       stage.convert += performance.now() - t;
-      pixels += rect.width * rect.height;
-      rectCount++;
     }
   }
-}
+});
+const stageTotal = stage.parse + stage.decompress + stage.convert;
+const perMP = (ms: number) => r2((ms / stageTotal) * (1000 / js)); // share of the JS decoder's ms per megapixel
 
-const reset = () => { stage.parse = stage.decompress = stage.convert = 0; pixels = compressedRects = rectCount = 0; };
-
-pass(); pass(); // warm up the JIT
-const rounds: Array<{ mps: number; parse: number; decompress: number; convert: number }> = [];
-let megapixelsPerPass = 0, compressedShare = 0;
-for (let round = 0; round < 5; round++) {
-  reset();
-  const start = performance.now();
-  let passes = 0;
-  do { pass(); passes++; } while (performance.now() - start < 1000);
-  const mp = pixels / 1e6;
-  megapixelsPerPass = mp / passes;
-  compressedShare = compressedRects / rectCount;
-  rounds.push({ mps: mp / ((performance.now() - start) / 1000), parse: stage.parse / mp, decompress: stage.decompress / mp, convert: stage.convert / mp });
+// ── native codec: correctness gate, then each kernel ──
+let native: any = null;
+if (nativeCodecLoaded()) {
+  const nativeDecode = (compressed: boolean, data: Buffer, bw: number, bh: number, w: number, h: number) => {
+    const out = Buffer.alloc(w * h * 4);
+    return nativeDecode16(compressed, data, bw, bh, w, h, out) ? out : null;
+  };
+  let mismatches = 0, cases = 0;
+  const kernels: Array<[number, string]> = [[1, 'portable'], [2, 'avx2'], [3, 'asm']];
+  for (const [kernel] of kernels) {
+    setNativeKernel(kernel);
+    for (const r of allRects) {
+      if (r.bitsPerPixel !== 16) continue;
+      cases++;
+      const out = nativeDecode(r.isCompressed, r.data, r.bitmapWidth, r.bitmapHeight, r.width, r.height);
+      if (!out || !out.equals(jsDecode(r))) mismatches++;
+    }
+  }
+  // Fuzz: random and opcode-heavy streams with random geometry. Any byte string is a valid RLE
+  // stream to the JS decoder, so it serves as the oracle for malformed and truncated input too.
+  let seed = 12345;
+  const rnd = (n: number) => { seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0; return seed % n; };
+  const ops = [0x00, 0x20, 0x40, 0x60, 0x80, 0xC0, 0xD0, 0xE0, 0xF0, 0xF1, 0xF2, 0xF3, 0xF4, 0xF6, 0xF7, 0xF8, 0xF9, 0xFA, 0xFD, 0xFE, 0xA0, 0xF5, 0xFF];
+  for (let i = 0; i < 100000; i++) {
+    const bw = 1 + rnd(70), bh = 1 + rnd(40), w = Math.max(1, bw - rnd(5) + rnd(3)), h = Math.max(1, bh - rnd(4) + rnd(3));
+    const compressed = i % 5 !== 0;
+    const data = Buffer.allocUnsafe(compressed ? rnd(i % 7 === 0 ? 4 : 160) : Math.max(0, bw * bh * 2 - rnd(6)));
+    for (let j = 0; j < data.length; j++) data[j] = compressed && rnd(3) === 0 ? (ops[rnd(ops.length)] | rnd(i % 3 === 0 ? 1 : 32)) & 0xFF : rnd(256);
+    setNativeKernel(1 + (i % 3));
+    cases++;
+    const out = nativeDecode(compressed, data, bw, bh, w, h);
+    const expected = bitmap.bitmapToRGBA(compressed ? bitmap.decompressBitmap(data, bw, bh, 16) : data, w, h, 16, bw, bh);
+    if (!out || !out.equals(expected)) mismatches++;
+  }
+  native = { matchesJs: mismatches === 0, casesCompared: cases, mismatches, kernelMegapixelsPerSecond: {} as Record<string, number> };
+  for (const [kernel, name] of kernels) {
+    setNativeKernel(kernel);
+    native.kernelMegapixelsPerSecond[name] = rate(() => { for (const u of updates) bitmap.decodeBitmapUpdate(u); });
+  }
+  setNativeKernel(0);
 }
-rounds.sort((a, b) => a.mps - b.mps);
-const median = rounds[2];
-const r2 = (n: number) => Math.round(n * 100) / 100;
 
 console.log(JSON.stringify({
   source: recording ? 'recording' : 'generated raw 16-bpp tiles (no RLE)',
+  codec: nativeCodecLoaded() ? 'native' : 'js',
   updates: updates.length,
   megapixelsPerPass: r2(megapixelsPerPass),
-  compressedShare: r2(compressedShare),
-  megapixelsPerSecond: Math.round(median.mps),
-  msPerMegapixel: { parse: r2(median.parse), decompress: r2(median.decompress), convert: r2(median.convert) },
+  compressedShare: r2(allRects.filter((r) => r.isCompressed).length / allRects.length),
+  megapixelsPerSecond: product,
+  js: { megapixelsPerSecond: js, msPerMegapixel: { parse: perMP(stage.parse), decompress: perMP(stage.decompress), convert: perMP(stage.convert) } },
+  native,
 }));

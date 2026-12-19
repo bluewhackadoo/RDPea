@@ -18,7 +18,7 @@ import * as types from './types';
 export interface RdpClientEvents {
   connect: () => void;
   ready: () => void;
-  bitmap: (rects: Array<{ x: number; y: number; width: number; height: number; data: Buffer }>) => void;
+  bitmap: (frame: bitmap.RgbaFrame) => void;
   audio: (pcmData: Buffer, format: types.AudioFormat) => void;
   clipboard: (text: string) => void;
   pointer: (update: pointer.PointerUpdate) => void;
@@ -989,23 +989,12 @@ export class RdpClient extends EventEmitter {
   private decodeBitmapUpdate(data: Buffer): void {
     if (this.listenerCount('rawBitmap')) this.emit('rawBitmap', data); // benchmark recording
     const t = performance.now();
-    const rects = bitmap.parseBitmapUpdateData(data);
-    const processedRects = rects.map(rect => {
-      let pixelData: Buffer;
-      const bw = rect.bitmapWidth, bh = rect.bitmapHeight;
-      if (rect.isCompressed) {
-        const decompressed = bitmap.decompressBitmap(rect.data, bw, bh, rect.bitsPerPixel);
-        pixelData = bitmap.bitmapToRGBA(decompressed, rect.width, rect.height, rect.bitsPerPixel, bw, bh);
-      } else {
-        pixelData = bitmap.bitmapToRGBA(rect.data, rect.width, rect.height, rect.bitsPerPixel, bw, bh);
-      }
-      this.stats.pixels += rect.width * rect.height;
-      return { x: rect.x, y: rect.y, width: rect.width, height: rect.height, data: pixelData };
-    });
+    const frame = bitmap.decodeBitmapUpdate(data);
     this.stats.decodeMs += performance.now() - t;
-    this.stats.rects += rects.length;
+    this.stats.rects += frame.rects.length;
+    this.stats.pixels += frame.data.length / 4;
     if (!this.stats.firstBitmap) this.stats.firstBitmap = this.elapsed();
-    this.emit('bitmap', processedRects);
+    if (frame.rects.length) this.emit('bitmap', frame);
   }
 
   private handleErrorInfo(data: Buffer): void {

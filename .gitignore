@@ -27,3 +27,6 @@ DISTRIBUTION.md
 bench/.out/
 bench/results/
 bench/recordings/
+
+# Native codec build output
+native/rdpea-codec/target/

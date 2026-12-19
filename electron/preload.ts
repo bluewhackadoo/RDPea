@@ -53,8 +53,8 @@ contextBridge.exposeInMainWorld('rdpea', {
     ipcRenderer.on('rdp:debug-log', handler);
     return () => ipcRenderer.removeListener('rdp:debug-log', handler);
   },
-  onFrame: (callback: (connectionId: string, rects: any[], sentAt?: number) => void) => {
-    const handler = (_event: any, connectionId: string, rects: any[], sentAt?: number) => callback(connectionId, rects, sentAt);
+  onFrame: (callback: (connectionId: string, frame: any, sentAt?: number) => void) => {
+    const handler = (_event: any, connectionId: string, frame: any, sentAt?: number) => callback(connectionId, frame, sentAt);
     ipcRenderer.on('rdp:frame', handler);
     return () => ipcRenderer.removeListener('rdp:frame', handler);
   },

@@ -5,7 +5,7 @@ import {
   WifiOff, ArrowLeft, Loader2, Minus, Square, X,
   Monitor, PanelTopClose, PanelTop, Bug, ChevronDown, ChevronUp,
 } from 'lucide-react';
-import { BitmapRectIPC, AudioDataIPC, PointerUpdateIPC } from '../types';
+import { FrameIPC, AudioDataIPC, PointerUpdateIPC } from '../types';
 
 // DOM key code → RDP scan code mapping (matches electron/rdp/input.ts)
 const DOM_TO_SCANCODE: Record<string, { code: number; extended: boolean }> = {
@@ -179,7 +179,7 @@ export function SessionView() {
   const retryTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
   // ── Frame rendering with requestAnimationFrame batching ─────────
-  const pendingRectsRef = useRef<BitmapRectIPC[]>([]);
+  const pendingFramesRef = useRef<FrameIPC[]>([]);
   const pendingSentAtRef = useRef(0); // main-process send time of the oldest unpainted rect
   const rafIdRef = useRef<number>(0);
 
@@ -398,38 +398,40 @@ export function SessionView() {
     const bctx = getBackCtx(rdpW, rdpH);
     if (!bctx) return;
 
-    const rects = pendingRectsRef.current;
-    pendingRectsRef.current = [];
+    const frames = pendingFramesRef.current;
+    pendingFramesRef.current = [];
     const sentAt = pendingSentAtRef.current;
     pendingSentAtRef.current = 0;
     const paintStart = performance.now();
-    let pixelCount = 0;
+    let pixelCount = 0, rectCount = 0;
 
     // Union of everything painted this frame → one scaled blit to the screen
     let ux0 = Infinity, uy0 = Infinity, ux1 = -Infinity, uy1 = -Infinity;
-    for (let i = 0; i < rects.length; i++) {
-      const rect = rects[i];
-      try {
-        const src = rect.data;
-        const needed = rect.width * rect.height * 4;
-        if (src.byteLength < needed) continue;
-        // Zero-copy: wrap the IPC buffer directly as clamped RGBA
-        const pixels = new Uint8ClampedArray(src.buffer as ArrayBuffer, src.byteOffset, needed);
-        bctx.putImageData(new ImageData(pixels, rect.width, rect.height), rect.x, rect.y);
-        pixelCount += rect.width * rect.height;
-        if (rect.x < ux0) ux0 = rect.x;
-        if (rect.y < uy0) uy0 = rect.y;
-        if (rect.x + rect.width > ux1) ux1 = rect.x + rect.width;
-        if (rect.y + rect.height > uy1) uy1 = rect.y + rect.height;
-      } catch {
-        // skip bad frame
+    for (const frame of frames) {
+      const src = frame.data;
+      for (const rect of frame.rects) {
+        try {
+          const needed = rect.width * rect.height * 4;
+          if (rect.offset < 0 || rect.offset + needed > src.byteLength) continue;
+          // Zero-copy: wrap this rect's slice of the IPC buffer as clamped RGBA
+          const pixels = new Uint8ClampedArray(src.buffer as ArrayBuffer, src.byteOffset + rect.offset, needed);
+          bctx.putImageData(new ImageData(pixels, rect.width, rect.height), rect.x, rect.y);
+          pixelCount += rect.width * rect.height;
+          rectCount++;
+          if (rect.x < ux0) ux0 = rect.x;
+          if (rect.y < uy0) uy0 = rect.y;
+          if (rect.x + rect.width > ux1) ux1 = rect.x + rect.width;
+          if (rect.y + rect.height > uy1) uy1 = rect.y + rect.height;
+        } catch {
+          // skip bad rect
+        }
       }
     }
     if (ux1 > ux0 && uy1 > uy0) blit(ux0, uy0, ux1 - ux0, uy1 - uy0);
 
     const paintMs = performance.now() - paintStart;
     const now = Date.now();
-    perf.flushes++; perf.rects += rects.length; perf.pixels += pixelCount;
+    perf.flushes++; perf.rects += rectCount; perf.pixels += pixelCount;
     perf.paintMs += paintMs;
     if (paintMs > perf.maxPaintMs) perf.maxPaintMs = paintMs;
     if (!perf.firstPaintAt) perf.firstPaintAt = now;
@@ -460,11 +462,10 @@ export function SessionView() {
     };
   }, [isConnected, canvasSize, layoutViewport, applyCurrentPointer]);
 
-  const renderFrame = useCallback((rects: BitmapRectIPC[], sentAt?: number) => {
-    // Accumulate rects and schedule a single paint on next animation frame
+  const renderFrame = useCallback((frame: FrameIPC, sentAt?: number) => {
+    // Accumulate updates and schedule a single paint on next animation frame
     if (sentAt && !pendingSentAtRef.current) pendingSentAtRef.current = sentAt;
-    const pending = pendingRectsRef.current;
-    for (let i = 0; i < rects.length; i++) pending.push(rects[i]);
+    pendingFramesRef.current.push(frame);
     if (!rafIdRef.current) {
       rafIdRef.current = requestAnimationFrame(flushFrames);
     }
@@ -535,8 +536,8 @@ export function SessionView() {
   useEffect(() => {
     if (!connectionId || !window.rdpea) return;
 
-    const unsubFrame = window.rdpea.onFrame((id, rects, sentAt) => {
-      if (id === connectionId) renderFrame(rects, sentAt);
+    const unsubFrame = window.rdpea.onFrame((id, frame, sentAt) => {
+      if (id === connectionId) renderFrame(frame, sentAt);
     });
     const unsubAudio = window.rdpea.onAudio((id, audioData) => {
       if (id === connectionId) playAudio(audioData);

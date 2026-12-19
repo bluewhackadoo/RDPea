@@ -612,15 +612,13 @@ async function launchRdpConnection(conn: any): Promise<{ success: boolean; error
     client.on('connect', () => { tcpUp = true; });
 
     // Forward bitmap frames to session window only (raw Uint8Array, no base64)
-    client.on('bitmap', (rects: Array<{ x: number; y: number; width: number; height: number; data: Buffer }>) => {
+    client.on('bitmap', (frame: { data: Buffer; rects: Array<{ x: number; y: number; width: number; height: number; offset: number }> }) => {
       const sessionWin = sessionWindows.get(conn.id);
       if (sessionWin && !sessionWin.isDestroyed()) {
-        const frames = rects.map(r => ({
-          x: r.x, y: r.y, width: r.width, height: r.height,
-          data: new Uint8Array(r.data.buffer, r.data.byteOffset, r.data.byteLength),
-        }));
+        // One buffer per update: it owns its whole ArrayBuffer, so exactly these bytes cross IPC
+        const message = { data: new Uint8Array(frame.data.buffer, frame.data.byteOffset, frame.data.byteLength), rects: frame.rects };
         const t = performance.now();
-        sendToSession(conn.id, 'rdp:frame', frames, Date.now()); // send time lets the renderer measure latency
+        sendToSession(conn.id, 'rdp:frame', message, Date.now()); // send time lets the renderer measure latency
         client.stats.ipcSendMs += performance.now() - t;
       }
     });

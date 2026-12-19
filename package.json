@@ -76,7 +76,13 @@
           ]
         }
       ],
-      "icon": "build/icon.png"
+      "icon": "build/icon.png",
+      "extraResources": [
+        {
+          "from": "native/rdpea-codec/target/release/rdpea_codec.dll",
+          "to": "native/rdpea_codec.dll"
+        }
+      ]
     },
     "nsis": {
       "oneClick": true,

@@ -45,7 +45,13 @@ if (!flag('no-build')) {
   console.log('Building…');
   const b = run('bunx', ['--bun', 'vite', 'build']);
   if (b.status !== 0) { console.error(b.stdout, b.stderr); process.exit(1); }
+  // Native codec (Windows x64). Without a Rust toolchain the app and the benchmark use the JS decoder.
+  if (process.platform === 'win32') {
+    const c = spawnSync('cargo', ['build', '--release', '--manifest-path', path.join('native', 'rdpea-codec', 'Cargo.toml')], { cwd: root, encoding: 'utf8' });
+    if (c.error || c.status !== 0) console.log('Native codec not built (cargo missing or build failed): measuring the JS decoder.');
+  }
 }
+const codecDll = path.join(root, 'native', 'rdpea-codec', 'target', 'release', 'rdpea_codec.dll');
 
 const liveProfile = option('live');
 const recordPath = flag('record') ? path.join(recordingsDir, `${(liveProfile || 'live').replace(/[^\w.-]/g, '_')}.bin`) : '';
@@ -53,20 +59,24 @@ const recordPath = flag('record') ? path.join(recordingsDir, `${(liveProfile || 
 let live: any;
 if (liveProfile) {
   console.log(`Live: connecting to "${liveProfile}"…`);
-  live = runInApp('live', { RDPEA_BENCH_PROFILE: liveProfile, RDPEA_BENCH_ITERATIONS: option('iterations') || '5', RDPEA_BENCH_RECORD: recordPath });
+  live = runInApp('live', {
+    RDPEA_BENCH_PROFILE: liveProfile, RDPEA_BENCH_ITERATIONS: option('iterations') || '5', RDPEA_BENCH_RECORD: recordPath,
+    RDPEA_BENCH_SCREENSHOT: flag('screenshot') ? path.join(outDir, 'live.png') : '',
+  });
 }
 
-console.log('Synthetic render…');
-const synthetic = runInApp('synthetic');
-
-console.log('Decode…');
 const recordings = fs.readdirSync(recordingsDir).filter((f) => f.endsWith('.bin')).map((f) => path.join(recordingsDir, f))
   .filter((f) => fs.statSync(f).size > 0) // a failed live run leaves an empty file
   .sort((a, b) => fs.statSync(b).mtimeMs - fs.statSync(a).mtimeMs);
+
+console.log('Synthetic render…');
+const synthetic = runInApp('synthetic', { RDPEA_BENCH_RECORDING: recordings[0] || '' });
+
+console.log('Decode…');
 const decodeBundle = path.join(outDir, 'decode.cjs');
-const built = run('bun', ['build', path.join('bench', 'decode.ts'), '--target=node', '--format=cjs', `--outfile=${decodeBundle}`]);
+const built = run('bun', ['build', path.join('bench', 'decode.ts'), '--target=node', '--format=cjs', '--external', 'koffi', `--outfile=${decodeBundle}`]);
 if (built.status !== 0) { console.error(built.stdout, built.stderr); process.exit(1); }
-const dec = run(electron, [decodeBundle, ...(recordings[0] ? [recordings[0]] : [])], { ELECTRON_RUN_AS_NODE: '1' });
+const dec = run(electron, [decodeBundle, ...(recordings[0] ? [recordings[0]] : [])], { ELECTRON_RUN_AS_NODE: '1', RDPEA_CODEC_DLL: codecDll });
 let decode: any;
 try { decode = JSON.parse(dec.stdout.trim().split('\n').pop() || ''); } catch { decode = { error: (dec.stderr || dec.stdout || 'no output').slice(0, 400) }; }
 
@@ -74,8 +84,10 @@ try { decode = JSON.parse(dec.stdout.trim().split('\n').pop() || ''); } catch { 
 const summary: Record<string, number> = {};
 const put = (key: string, value: unknown) => { if (typeof value === 'number' && Number.isFinite(value)) summary[key] = Math.round(value * 100) / 100; };
 
-put('decode.megapixelsPerSecond', decode?.megapixelsPerSecond);
-for (const k of ['parse', 'decompress', 'convert']) put(`decode.${k}.msPerMP`, decode?.msPerMegapixel?.[k]);
+put('decode.megapixelsPerSecond', decode?.megapixelsPerSecond); // the path the app takes
+put('decode.js.megapixelsPerSecond', decode?.js?.megapixelsPerSecond);
+for (const k of ['parse', 'decompress', 'convert']) put(`decode.${k}.msPerMP`, decode?.js?.msPerMegapixel?.[k]); // JS decoder stages
+for (const [k, v] of Object.entries(decode?.native?.kernelMegapixelsPerSecond || {})) put(`decode.native.${k}.megapixelsPerSecond`, v);
 
 const syn = synthetic?.result;
 for (const [name, r] of [['flood', syn?.flood], ['floodScaled', syn?.floodScaled]] as Array<[string, any]>) {
@@ -84,6 +96,7 @@ for (const [name, r] of [['flood', syn?.flood], ['floodScaled', syn?.floodScaled
   put(`render.${name}.paint.msPerMP`, r?.paintMsPerMP);
   put(`render.${name}.maxMainLagMs`, r?.maxMainLagMs);
 }
+for (const [k, v] of [['megapixelsPerSecond', syn?.replay?.throughputMPs], ['firstPaintMs', syn?.replay?.firstPaintMs], ['decode.msPerMP', syn?.replay?.decodeMsPerMP], ['ipcSend.msPerMP', syn?.replay?.ipcSendMsPerMP], ['paint.msPerMP', syn?.replay?.paintMsPerMP], ['maxMainLagMs', syn?.replay?.maxMainLagMs]] as Array<[string, unknown]>) put(`render.replay.${k}`, v);
 put('render.paced.latencyP50Ms', syn?.paced?.latencyP50Ms);
 put('render.paced.latencyP95Ms', syn?.paced?.latencyP95Ms);
 put('render.paced.paintMsPerFlush', syn?.paced?.paintMsPerFlush);
@@ -112,6 +125,7 @@ const meta = {
   liveProfile: liveProfile ? 'yes' : 'no', // the profile name is not stored: results may be committed
   liveRuns: measured.length,
   decodeSource: decode?.source,
+  codec: decode?.codec,
 };
 
 const baseline = fs.existsSync(baselinePath) ? JSON.parse(fs.readFileSync(baselinePath, 'utf8')) : null;
@@ -127,6 +141,7 @@ for (const [key, value] of Object.entries(summary)) {
   }
   console.log(`${key.padEnd(44)}${String(base ?? '').padStart(12)}${String(value).padStart(12)}${change.padStart(10)}`);
 }
+if (decode?.native && !decode.native.matchesJs) console.log(`\nREGRESSION: native decoder output differs from the JS decoder (${decode.native.mismatches} of ${decode.native.casesCompared} cases)`);
 if (syn && !syn.earlyDelivery) console.log('\nREGRESSION: messages sent before the session page loaded were lost (earlyDelivery=false)');
 for (const [stage, body] of [['live', live], ['synthetic', synthetic], ['decode', decode]] as Array<[string, any]>) {
   if (body?.error) console.log(`\n${stage} failed: ${body.error}`);
@@ -138,6 +153,7 @@ const resultFile = path.join(resultsDir, `${stamp}.json`);
 fs.writeFileSync(resultFile, JSON.stringify({ meta, summary, decode, synthetic, live }, null, 2));
 console.log(`\nFull result: ${path.relative(root, resultFile)}`);
 if (flag('save-baseline')) {
-  fs.writeFileSync(baselinePath, JSON.stringify({ meta, summary }, null, 2) + '\n');
+  // Stages that did not run this time (live, without --live) keep their previous baseline numbers
+  fs.writeFileSync(baselinePath, JSON.stringify({ meta, summary: { ...baseline?.summary, ...summary } }, null, 2) + '\n');
   console.log(`Baseline saved: ${path.relative(root, baselinePath)}`);
 }

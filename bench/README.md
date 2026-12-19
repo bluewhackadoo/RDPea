@@ -21,6 +21,14 @@ bun run bench --live "<saved connection name>" --iterations 5 --record --save-ba
 - `decode.*` uses a recording of real server traffic when one exists in `bench/recordings/`
   (made by `--record`). Without one it falls back to generated uncompressed tiles, which never
   reach the RLE decompressor, so `decode.decompress` reads 0 until a recording exists.
+- `decode.megapixelsPerSecond` is the path the app takes: the native codec (`native/rdpea-codec`,
+  Rust) on Windows x64, the JS decoder elsewhere. `decode.js.*` and the three stage figures are
+  the JS decoder. `decode.native.*` compares the colour-conversion kernels: portable Rust, AVX2
+  intrinsics, hand-written AVX2 assembly.
+- Every run checks that the native decoder's output equals the JS decoder's, byte for byte, on
+  the recording and on 100,000 fuzzed streams. A difference prints `REGRESSION`.
+- `render.replay` pushes the recording through the app's own decoder, IPC and canvas path:
+  the closest thing to a live session without a server, split into decode, IPC send and paint.
 - `render.flood` is full-desktop repaints back to back, `render.floodScaled` is the same with the
   window smaller than the desktop (the scaled blit shown while a resize is in flight).
 - `connect.*Ms` are milliseconds from the moment the connection is launched. `settledMs` is the
@@ -45,6 +53,7 @@ machine.
 - One extra warm-up connect is made and discarded: it may include a logon.
 - The profile name is not written to the results. Recordings contain the remote screen, so
   `bench/recordings/` is git-ignored.
+- `--screenshot` saves what the session window painted to `bench/.out/live.png`.
 - A window opens and resizes itself during the run. System-shortcut capture is off for it.
 
 ## How it works
