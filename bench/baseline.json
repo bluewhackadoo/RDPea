@@ -1,0 +1,30 @@
+{
+  "meta": {
+    "date": "2026-12-19T20:36:54.781Z",
+    "commit": "ddcf2b5",
+    "cpu": "AMD Ryzen 9 7950X3D 16-Core Processor",
+    "electron": "28.3.3",
+    "desktop": "1600x900",
+    "scaleFactor": 1.25,
+    "liveProfile": "no",
+    "liveRuns": 0,
+    "decodeSource": "generated raw 16-bpp tiles (no RLE)"
+  },
+  "summary": {
+    "decode.megapixelsPerSecond": 156,
+    "decode.parse.msPerMP": 0.06,
+    "decode.decompress.msPerMP": 0,
+    "decode.convert.msPerMP": 6.35,
+    "render.flood.megapixelsPerSecond": 176,
+    "render.flood.ipcSend.msPerMP": 0.34,
+    "render.flood.paint.msPerMP": 1.08,
+    "render.flood.maxMainLagMs": 13.4,
+    "render.floodScaled.megapixelsPerSecond": 173.7,
+    "render.floodScaled.ipcSend.msPerMP": 0.35,
+    "render.floodScaled.paint.msPerMP": 1.11,
+    "render.floodScaled.maxMainLagMs": 13.1,
+    "render.paced.latencyP50Ms": 2,
+    "render.paced.latencyP95Ms": 3,
+    "render.paced.paintMsPerFlush": 0.37
+  }
+}
