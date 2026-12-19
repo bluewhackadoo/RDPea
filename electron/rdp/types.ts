@@ -186,6 +186,7 @@ export const CTRLACTION_COOPERATE = 0x0004;
 export const CHANNEL_FLAG_FIRST = 0x00000001;
 export const CHANNEL_FLAG_LAST = 0x00000002;
 export const CHANNEL_FLAG_SHOW_PROTOCOL = 0x00000010;
+export const CHANNEL_OPTION_SHOW_PROTOCOL = 0x00200000; // CHANNEL_DEF option that permits the flag above
 
 // RDPSND (Audio Output)
 export const RDPSND_CHANNEL_NAME = 'rdpsnd';

@@ -90,7 +90,7 @@ put('render.paced.paintMsPerFlush', syn?.paced?.paintMsPerFlush);
 
 const measured: any[] = (live?.result?.runs || []).filter((r: any) => !r.warmup && r.connect);
 if (measured.length) {
-  for (const k of ['tcpMs', 'securityMs', 'readyMs', 'firstBitmapMs', 'firstPaintMs', 'settledMs', 'decodeMsPerMP', 'maxMainLagMs']) {
+  for (const k of ['tcpMs', 'securityMs', 'readyMs', 'firstBitmapMs', 'firstPaintMs', 'settledMs', 'displayControlMs', 'decodeMsPerMP', 'maxMainLagMs']) {
     put(`connect.${k}`, median(measured.map((r) => r.connect[k])));
   }
   const windows: string[] = [...new Set(measured.flatMap((r) => (r.resizes || []).map((z: any) => z.window)))] as string[];

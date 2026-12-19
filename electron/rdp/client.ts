@@ -60,6 +60,7 @@ export class RdpClient extends EventEmitter {
     tcp: 0,
     phases: {} as Record<string, number>, // first entry into each protocol phase
     firstBitmap: 0,
+    displayControl: 0,                    // server opened the Display Control channel: live resize works from here
     activations: [] as number[],          // every Demand Active: [0] is "ready", later ones follow resizes
     decodeMs: 0, rects: 0, pixels: 0, wireBytes: 0,
     ipcSendMs: 0,                         // time spent handing frames to the renderer, added by the host process
@@ -1143,6 +1144,7 @@ export class RdpClient extends EventEmitter {
     for (const line of result.log) this.log(line);
     for (const resp of result.responses) this.sendVirtualChannelData(dynvc.DRDYNVC_CHANNEL_NAME, resp);
     if (result.displayControlReady) {
+      this.stats.displayControl = this.elapsed();
       this.emit('displayControl', true);
       if (this.pendingResize) {
         const p = this.pendingResize;
@@ -1235,7 +1237,11 @@ export class RdpClient extends EventEmitter {
 
     const w = new BufferWriter(data.length + 8);
     w.writeUInt32LE(data.length); // totalDataLength
-    w.writeUInt32LE(types.CHANNEL_FLAG_FIRST | types.CHANNEL_FLAG_LAST | types.CHANNEL_FLAG_SHOW_PROTOCOL);
+    // SHOW_PROTOCOL is only valid on channels registered with that option (cliprdr). Sent on any other
+    // channel, current Windows servers pass the 8-byte header to the endpoint as data and drop the
+    // message: every dynamic-channel reply was lost, and each server request sat out a 10 s timeout.
+    const showProtocol = channel.options & types.CHANNEL_OPTION_SHOW_PROTOCOL ? types.CHANNEL_FLAG_SHOW_PROTOCOL : 0;
+    w.writeUInt32LE(types.CHANNEL_FLAG_FIRST | types.CHANNEL_FLAG_LAST | showProtocol);
     w.writeBuffer(data);
 
     const mcsData = protocol.buildMCSSendDataRequest(this.userId, channel.id, w.toBuffer());

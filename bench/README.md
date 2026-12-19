@@ -25,6 +25,8 @@ bun run bench --live "<saved connection name>" --iterations 5 --record --save-ba
   window smaller than the desktop (the scaled blit shown while a resize is in flight).
 - `connect.*Ms` are milliseconds from the moment the connection is launched. `settledMs` is the
   last paint of the initial burst (nothing painted for 300 ms afterwards).
+- `connect.displayControlMs` is when the server opened its Display Control channel. Live resize
+  cannot work before that, and the resize steps wait for it.
 - `resize.<window>.*Ms` are milliseconds from the window changing size. All of them include the
   600 ms the client waits for the size to settle before asking the server.
 - `maxMainLagMs` is the longest main-process stall. Windows timers tick every ~16 ms, so readings

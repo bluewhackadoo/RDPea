@@ -204,6 +204,9 @@ async function runLive(host: BenchHost): Promise<any> {
     if (!client || !win) { run.error = 'session did not start'; continue; }
     let error = '';
     client.on('error', (e: Error) => { error = e.message; });
+    // Kept for diagnosing a resize that never completes
+    const displayLog: string[] = [];
+    client.on('log', (m: string) => { if (/DVC|Display|resize|Deactivate|re-activated/i.test(m) && displayLog.length < 40) displayLog.push(`${Date.now() - client.stats.startedAt}ms ${m}`); });
     if (recordPath && i === 1) {
       const out = fs.createWriteStream(recordPath);
       client.on('rawBitmap', (data: Buffer) => { const len = Buffer.alloc(4); len.writeUInt32LE(data.length); out.write(len); out.write(data); });
@@ -226,15 +229,27 @@ async function runLive(host: BenchHost): Promise<any> {
         wireKB: Math.round(s.wireBytes / 1024), rects: s.rects, maxMainLagMs: lag.take(),
       };
 
+      // Resizing needs the server's Display Control channel, which some servers open late
+      for (const deadline = Date.now() + 45000; !client.supportsDynamicResize() && Date.now() < deadline && !error;) await sleep(100);
+      run.connect.displayControlMs = round(s.displayControl);
+
       run.resizes = [];
       let epoch = p.epoch;
-      for (const [w, h] of sizes) {
+      for (const [w, h] of client.supportsDynamicResize() ? sizes : []) {
         const before = { decodeMs: s.decodeMs, ipcSendMs: s.ipcSendMs, pixels: s.pixels };
         lag.take();
         const t = Date.now();
         win.setContentSize(w, h + TOOLBAR);
         const q = await settled(win, (r) => r.epoch > epoch && r.flushes > 0, 20000, () => !!error);
-        if (!q) { run.resizes.push({ window: `${w}x${h}`, error: error || 'timeout (server may not offer Display Control)' }); continue; }
+        if (!q) {
+          const now = await rendererPerf(win);
+          run.resizes.push({
+            window: `${w}x${h}`, error: error || 'timeout waiting for the desktop to follow the window',
+            contentSize: win.getContentSize().join('x'), rendererDesktop: `${now?.width}x${now?.height}`, epoch: now?.epoch,
+            dynamicResizeSupported: client.supportsDynamicResize(), log: displayLog.slice(),
+          });
+          continue;
+        }
         epoch = q.epoch;
         const mp = (s.pixels - before.pixels) / 1e6 || 1;
         run.resizes.push({
