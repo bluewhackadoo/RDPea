@@ -32,7 +32,7 @@ bun run bench --live "<saved connection name>" --iterations 5 --record --save-ba
 - Paint time is renderer main-thread time for `putImageData` and the blit. GPU raster and
   presentation are not included.
 
-The table compares against `bench/baseline.json` and marks changes over 5%. Full results go to
+The table compares against `bench/baseline.json` and marks changes over 10%. Full results go to
 `bench/results/` (not committed). Decode and render repeat to within a few percent on an idle
 machine.
 

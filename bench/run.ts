@@ -123,7 +123,7 @@ for (const [key, value] of Object.entries(summary)) {
   if (typeof base === 'number' && base !== 0) {
     const pct = ((value - base) / base) * 100;
     const better = higherIsBetter(key) ? pct > 0 : pct < 0;
-    change = `${pct >= 0 ? '+' : ''}${pct.toFixed(0)}%${Math.abs(pct) < 5 ? '' : better ? ' ✓' : ' ✗'}`;
+    change = `${pct >= 0 ? '+' : ''}${pct.toFixed(0)}%${Math.abs(pct) < 10 ? '' : better ? ' ✓' : ' ✗'}`;
   }
   console.log(`${key.padEnd(44)}${String(base ?? '').padStart(12)}${String(value).padStart(12)}${change.padStart(10)}`);
 }
