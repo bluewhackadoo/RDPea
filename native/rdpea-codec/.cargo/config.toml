@@ -1,0 +1,3 @@
+# The app targets Chromium 120, which has WebAssembly SIMD
+[target.wasm32-unknown-unknown]
+rustflags = ["-C", "target-feature=+simd128"]

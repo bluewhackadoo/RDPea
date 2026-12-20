@@ -985,14 +985,18 @@ export class RdpClient extends EventEmitter {
     if (updateType === types.UpdateType.BITMAP) this.decodeBitmapUpdate(data);
   }
 
-  // Decode one bitmap update (slow-path and fast-path carry the same payload) and emit it as RGBA rects
+  /** Set by the host once the session window can decode bitmaps itself: updates are then passed on as received */
+  rendererDecodes = false;
+
+  // One bitmap update (slow-path and fast-path carry the same payload): emitted as received when the
+  // session window decodes, otherwise decoded here and emitted as RGBA rects
   private decodeBitmapUpdate(data: Buffer): void {
     if (this.listenerCount('rawBitmap')) this.emit('rawBitmap', data); // benchmark recording
     const t = performance.now();
-    const frame = bitmap.decodeBitmapUpdate(data);
+    const frame = (this.rendererDecodes && bitmap.describeBitmapUpdate(data)) || bitmap.decodeBitmapUpdate(data);
     this.stats.decodeMs += performance.now() - t;
     this.stats.rects += frame.rects.length;
-    this.stats.pixels += frame.data.length / 4;
+    this.stats.pixels += ('size' in frame ? frame.size : frame.data.length) / 4;
     if (!this.stats.firstBitmap) this.stats.firstBitmap = this.elapsed();
     if (frame.rects.length) this.emit('bitmap', frame);
   }

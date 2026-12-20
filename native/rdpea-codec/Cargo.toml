@@ -3,7 +3,7 @@ name = "rdpea-codec"
 version = "0.1.0"
 edition = "2021"
 publish = false
-description = "Native bitmap decoder for the RDPea Electron client (loaded through koffi)"
+description = "Bitmap decoder for the RDPea Electron client: shipped as WebAssembly, built natively for the benchmark"
 
 [lib]
 crate-type = ["cdylib"]

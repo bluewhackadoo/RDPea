@@ -5,6 +5,7 @@ import fs from 'fs';
 import { autoUpdater } from 'electron-updater';
 import { exec } from 'child_process';
 import { RdpClient, RdpClientConfig, PointerUpdate } from './rdp';
+import type { RgbaFrame, EncodedFrame } from './rdp/bitmap';
 import { installKeyHook, uninstallKeyHook, HookedKeyEvent } from './keyhook';
 import { sendWakeOnLan, lookupMac } from './wol';
 import { runBench } from './bench';
@@ -166,6 +167,7 @@ function createMainWindow() {
 // sent before the renderer has subscribed would be lost (desktop size, the first frames), so
 // messages are held until the page reports that it is listening.
 const sessionListening = new Set<string>();
+const sessionDecodes = new Set<string>(); // session windows whose page decodes bitmaps itself (src/codec.ts loaded)
 const sessionBacklog = new Map<string, Array<[string, any[]]>>();
 
 function sendToSession(connectionId: string, channel: string, ...args: any[]): void {
@@ -243,6 +245,7 @@ function createSessionWindow(connectionId: string, connectionName: string, rdpWi
     if (focusedSessionId === connectionId) focusedSessionId = null;
     hookForwardedKeys.delete(connectionId);
     sessionListening.delete(connectionId);
+    sessionDecodes.delete(connectionId);
     sessionBacklog.delete(connectionId);
     sessionWindows.delete(connectionId);
     terminateRdpClient(connectionId);
@@ -600,6 +603,7 @@ async function launchRdpConnection(conn: any): Promise<{ success: boolean; error
 
     const client = new RdpClient(config);
     rdpClients.set(conn.id, client);
+    client.rendererDecodes = sessionDecodes.has(conn.id);
 
     // If global debug is on, auto-enable for this connection
     if (debugGlobal) debugConnections.add(conn.id);
@@ -612,11 +616,11 @@ async function launchRdpConnection(conn: any): Promise<{ success: boolean; error
     client.on('connect', () => { tcpUp = true; });
 
     // Forward bitmap frames to session window only (raw Uint8Array, no base64)
-    client.on('bitmap', (frame: { data: Buffer; rects: Array<{ x: number; y: number; width: number; height: number; offset: number }> }) => {
+    client.on('bitmap', (frame: RgbaFrame | EncodedFrame) => {
       const sessionWin = sessionWindows.get(conn.id);
       if (sessionWin && !sessionWin.isDestroyed()) {
         // One buffer per update: it owns its whole ArrayBuffer, so exactly these bytes cross IPC
-        const message = { data: new Uint8Array(frame.data.buffer, frame.data.byteOffset, frame.data.byteLength), rects: frame.rects };
+        const message = { ...frame, data: new Uint8Array(frame.data.buffer, frame.data.byteOffset, frame.data.byteLength) };
         const t = performance.now();
         sendToSession(conn.id, 'rdp:frame', message, Date.now()); // send time lets the renderer measure latency
         client.stats.ipcSendMs += performance.now() - t;
@@ -813,10 +817,16 @@ function registerIpcHandlers() {
     return true;
   });
 
-  // A session page has attached its listeners: deliver what was held for it, in order
-  ipcMain.on('session:listening', (event, connectionId: string) => {
+  // A session page has attached its listeners: deliver what was held for it, in order.
+  // `canDecode` says its bitmap decoder loaded; it calls again with false if that decoder fails.
+  ipcMain.on('session:listening', (event, connectionId: string, canDecode?: boolean) => {
     const win = sessionWindows.get(connectionId);
     if (!win || win.isDestroyed() || win.webContents !== event.sender) return;
+    // RDPEA_CODEC=js keeps decoding in this process (benchmark comparisons, troubleshooting)
+    const decodes = canDecode === true && process.env.RDPEA_CODEC !== 'js';
+    if (decodes) sessionDecodes.add(connectionId); else sessionDecodes.delete(connectionId);
+    const client = rdpClients.get(connectionId);
+    if (client) client.rendererDecodes = decodes;
     sessionListening.add(connectionId);
     for (const [channel, args] of sessionBacklog.get(connectionId) || []) win.webContents.send(channel, connectionId, ...args);
     sessionBacklog.delete(connectionId);
@@ -1031,7 +1041,7 @@ function setupAutoUpdater() {
 app.whenReady().then(() => {
   registerIpcHandlers();
   createMainWindow();
-  setupAutoUpdater();
+  if (!process.env.RDPEA_BENCH) setupAutoUpdater(); // a benchmark run in an installed build must not start an update
   installKeyHook(handleHookedKey);
 
   if (process.env.RDPEA_BENCH) {
@@ -1043,6 +1053,7 @@ app.whenReady().then(() => {
       openWindow: createSessionWindow,
       desktopSize: measureSessionDesktopSize,
       send: sendToSession,
+      rendererDecodes: (id) => sessionDecodes.has(id),
     });
   }
 

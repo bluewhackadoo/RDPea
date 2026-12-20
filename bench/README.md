@@ -12,7 +12,7 @@ bun run bench --live "<saved connection name>" --iterations 5 --record --save-ba
 
 | Stage | Needs a server | What it measures |
 |---|---|---|
-| decode | no | Main-process decoder (parse, RLE decompress, RGBA convert) in megapixels per second, under Electron's own V8 |
+| decode | no | The bitmap decoders (parse, RLE decompress, RGBA convert) in megapixels per second, under Electron's own V8 |
 | render | no | The real session window fed with generated frames: IPC + canvas throughput, and send-to-painted latency at 30 fps |
 | connect, resize | yes (`--live`) | A real connection inside the real app: time to TCP, security, ready, first bitmap, first paint, settled paint; then three window resizes end to end |
 
@@ -21,16 +21,19 @@ bun run bench --live "<saved connection name>" --iterations 5 --record --save-ba
 - `decode.*` uses a recording of real server traffic when one exists in `bench/recordings/`
   (made by `--record`). Without one it falls back to generated uncompressed tiles, which never
   reach the RLE decompressor, so `decode.decompress` reads 0 until a recording exists.
-- `decode.megapixelsPerSecond` is the path the app takes: the native codec (`native/rdpea-codec`,
-  Rust) on Windows x64, the JS decoder elsewhere. `decode.js.*` and the three stage figures are
-  the JS decoder. `decode.native.*` compares the colour-conversion kernels: portable Rust, AVX2
-  intrinsics, hand-written AVX2 assembly.
-- Every run checks that the native decoder's output equals the JS decoder's, byte for byte, on
-  the recording and on 100,000 fuzzed streams. A difference prints `REGRESSION`.
+- `decode.megapixelsPerSecond` is the path the app takes: the codec in `native/rdpea-codec` (Rust)
+  built as WebAssembly, which the session window runs (`src/codec.ts`) so that only the compressed
+  update crosses IPC. `decode.js.*` and the three stage figures are the JS decoder in the main
+  process, the fallback. `decode.native.*` is the same Rust built as a DLL, only to compare its
+  colour-conversion kernels: portable, AVX2 intrinsics, hand-written AVX2 assembly.
+- Every run checks that the WebAssembly and native decoders' output equals the JS decoder's, byte
+  for byte, on the recording and on 100,000 fuzzed streams. A difference prints `REGRESSION`.
 - `render.replay` pushes the recording through the app's own decoder, IPC and canvas path:
-  the closest thing to a live session without a server, split into decode, IPC send and paint.
-- `render.flood` is full-desktop repaints back to back, `render.floodScaled` is the same with the
-  window smaller than the desktop (the scaled blit shown while a resize is in flight).
+  the closest thing to a live session without a server, split into decode (both processes), IPC
+  send and paint. `RDPEA_CODEC=js bun run bench` keeps decoding in the main process, for comparison.
+- `render.flood` is full-desktop repaints back to back, sent as RGBA: the fallback path, and a
+  measure of raw IPC cost. `render.floodScaled` is the same with the window smaller than the
+  desktop (the scaled blit shown while a resize is in flight).
 - `connect.*Ms` are milliseconds from the moment the connection is launched. `settledMs` is the
   last paint of the initial burst (nothing painted for 300 ms afterwards).
 - `connect.displayControlMs` is when the server opened its Display Control channel. Live resize

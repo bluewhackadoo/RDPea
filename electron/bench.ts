@@ -16,6 +16,7 @@ export interface BenchHost {
   openWindow(id: string, name: string, width: number, height: number): void;
   desktopSize(id: string): { width: number; height: number } | null;
   send(id: string, channel: string, ...args: any[]): void; // the app's own delivery path to a session window
+  rendererDecodes(id: string): boolean; // the session window decodes bitmaps itself
 }
 
 const ID = 'bench';
@@ -162,7 +163,8 @@ async function runSynthetic(host: BenchHost): Promise<any> {
   const floodMedian = () => median3(() => flood(100));
 
   // Recorded server traffic through the app's own decoder, IPC and canvas path: the closest thing
-  // to a live session that needs no server. Uses whichever decoder the app would (RDPEA_CODEC=js forces JS).
+  // to a live session that needs no server. Decodes wherever the app would: in the session window,
+  // or here in JS when RDPEA_CODEC=js is set.
   const replay = async (updates: Buffer[]) => {
     const mpPerPass = updates.reduce((n, u) => n + bitmap.parseBitmapUpdateData(u).reduce((m, r) => m + r.width * r.height, 0), 0) / 1e6;
     const passes = Math.max(1, Math.ceil(120 / mpPerPass));
@@ -171,10 +173,10 @@ async function runSynthetic(host: BenchHost): Promise<any> {
     for (let p = 0; p < passes; p++) {
       for (const update of updates) {
         const t = performance.now();
-        const frame = bitmap.decodeBitmapUpdate(update);
+        const frame = (host.rendererDecodes(ID) && bitmap.describeBitmapUpdate(update)) || bitmap.decodeBitmapUpdate(update);
         decodeMs += performance.now() - t;
-        send([{ data: new Uint8Array(frame.data.buffer, frame.data.byteOffset, frame.data.byteLength), rects: frame.rects }]);
-        sent += frame.data.length / 4;
+        send([{ ...frame, data: new Uint8Array(frame.data.buffer, frame.data.byteOffset, frame.data.byteLength) }]);
+        sent += ('size' in frame ? frame.size : frame.data.length) / 4;
       }
       await new Promise<void>((r) => setImmediate(r));
       while ((sent - ((await rendererPerf(win))?.pixels ?? 0)) / 1e6 > 15) await sleep(2); // backpressure, as in flood
@@ -184,10 +186,11 @@ async function runSynthetic(host: BenchHost): Promise<any> {
     if (!q) return { error: 'timeout waiting for the renderer to paint the replay', ...(await diagnose(win)) };
     return {
       megapixels: round(mp, 2), updates: updates.length * passes,
+      decoder: host.rendererDecodes(ID) ? 'session window (WebAssembly)' : 'main process (JS)',
       firstPaintMs: q.firstPaintAt - start, // first decoded update to first pixels: main-to-renderer latency under load
       wallMs: q.lastPaintAt - start,
       throughputMPs: round(mp / ((q.lastPaintAt - start) / 1000)),
-      decodeMsPerMP: round(decodeMs / mp, 2),
+      decodeMsPerMP: round((decodeMs + q.decodeMs) / mp, 2), // both processes
       ipcSendMsPerMP: round(sendMs / mp, 2),
       paintMsPerMP: round(q.paintMs / mp, 2),
       maxPaintMs: round(q.maxPaintMs),
@@ -276,8 +279,9 @@ async function runLive(host: BenchHost): Promise<any> {
         tcpMs: round(s.tcp), securityMs: round(s.phases.mcs ?? 0), licensingMs: round(s.phases.licensing ?? 0),
         readyMs: round(s.activations[0] ?? 0), firstBitmapMs: round(s.firstBitmap),
         firstPaintMs: p.firstPaintAt - s.startedAt, settledMs: p.lastPaintAt - s.startedAt,
-        decodeMs: round(s.decodeMs), ipcSendMs: round(s.ipcSendMs), paintMs: round(p.paintMs),
-        decodeMsPerMP: round(s.decodeMs / (s.pixels / 1e6 || 1), 2),
+        decoder: client.rendererDecodes ? 'session window (WebAssembly)' : 'main process (JS)',
+        decodeMs: round(s.decodeMs + p.decodeMs), ipcSendMs: round(s.ipcSendMs), paintMs: round(p.paintMs), // decode: both processes
+        decodeMsPerMP: round((s.decodeMs + p.decodeMs) / (s.pixels / 1e6 || 1), 2),
         wireKB: Math.round(s.wireBytes / 1024), rects: s.rects, maxMainLagMs: lag.take(),
         // More than one activation here means the desktop was re-negotiated during connect (each one repaints everything)
         activationsMs: s.activations.map((a) => round(a)), rendererEpoch: p.epoch,
@@ -311,8 +315,8 @@ async function runLive(host: BenchHost): Promise<any> {
           window: `${w}x${h}`, desktop: `${q.width}x${q.height}`, megapixels: round(megapixels(q), 2),
           // All three include the renderer's 600 ms wait for the window size to settle
           reactivatedMs: q.activatedAt - t, firstPaintMs: q.firstPaintAt - t, settledMs: q.lastPaintAt - t,
-          decodeMs: round(s.decodeMs - before.decodeMs), ipcSendMs: round(s.ipcSendMs - before.ipcSendMs), paintMs: round(q.paintMs),
-          decodeMsPerMP: round((s.decodeMs - before.decodeMs) / mp, 2), maxMainLagMs: lag.take(),
+          decodeMs: round(s.decodeMs - before.decodeMs + q.decodeMs), ipcSendMs: round(s.ipcSendMs - before.ipcSendMs), paintMs: round(q.paintMs),
+          decodeMsPerMP: round((s.decodeMs - before.decodeMs + q.decodeMs) / mp, 2), maxMainLagMs: lag.take(),
         });
       }
     }

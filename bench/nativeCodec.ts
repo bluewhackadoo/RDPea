@@ -1,8 +1,7 @@
-// Optional native bitmap decoder (native/rdpea-codec: Rust, AVX2 when the CPU has it), loaded
-// through koffi. Windows x64 only for now. Whenever it is missing, fails to load, or refuses a
-// bitmap, callers fall back to the JS decoder in bitmap.ts, which produces identical bytes.
+// Benchmark only: the native build of native/rdpea-codec (Rust, AVX2 when the CPU has it), loaded
+// through koffi so bench/decode.ts can compare its kernels. Windows x64. The app itself ships the
+// WebAssembly build of the same code (src/codec.ts).
 import fs from 'fs';
-import path from 'path';
 
 type Decode16 = (src: Buffer, srcLen: number, bw: number, bh: number, w: number, h: number, dst: Buffer, dstLen: number) => number;
 
@@ -13,15 +12,8 @@ let tried = false;
 
 function load(): void {
   tried = true;
-  // RDPEA_CODEC=js forces the JS decoder (benchmark comparisons, troubleshooting)
-  if (process.env.RDPEA_CODEC === 'js' || process.platform !== 'win32' || process.arch !== 'x64') return;
-  const candidates = [
-    process.env.RDPEA_CODEC_DLL,
-    process.resourcesPath && path.join(process.resourcesPath, 'native', 'rdpea_codec.dll'),     // packaged app
-    path.join(__dirname, '..', 'native', 'rdpea-codec', 'target', 'release', 'rdpea_codec.dll'), // repo checkout
-  ];
-  const dll = candidates.find((p): p is string => !!p && fs.existsSync(p));
-  if (!dll) return;
+  const dll = process.env.RDPEA_CODEC_DLL; // set by bench/run.ts
+  if (process.platform !== 'win32' || process.arch !== 'x64' || !dll || !fs.existsSync(dll)) return;
   try {
     // eslint-disable-next-line @typescript-eslint/no-var-requires
     const lib = require('koffi').load(dll);
@@ -43,7 +35,7 @@ export function nativeCodecLoaded(): boolean {
 
 /**
  * Decode one 16-bpp bitmap (RLE-compressed or raw, bottom-up) into `dst` as top-down RGBA.
- * `dst.length` must be `w * h * 4`. Returns false when the caller has to use the JS decoder.
+ * `dst.length` must be `w * h * 4`. Returns false when the DLL is not loaded or refuses the bitmap.
  */
 export function nativeDecode16(compressed: boolean, src: Buffer, bw: number, bh: number, w: number, h: number, dst: Buffer): boolean {
   if (!tried) load();

@@ -51,8 +51,8 @@ jobs:
       - name: Generate icons
         run: bun run generate-icons
 
-      - name: Build native codec
-        run: cargo build --release --manifest-path native/rdpea-codec/Cargo.toml
+      - name: Build codec (WebAssembly)
+        run: bun run build:codec
 
       - name: Build (no publish)
         run: bunx --bun vite build && bunx electron-builder --win --publish never
@@ -184,6 +184,9 @@ jobs:
       - name: Generate icons
         run: bun run generate-icons
 
+      - name: Build codec (WebAssembly)
+        run: bun run build:codec
+
       # --publish never: letting electron-builder publish here created a *second*, draft
       # release for the same tag, so latest-mac.yml never reached the real release.
       - name: Build (no publish)
@@ -232,6 +235,9 @@ jobs:
 
       - name: Generate icons
         run: bun run generate-icons
+
+      - name: Build codec (WebAssembly)
+        run: bun run build:codec
 
       - name: Build (no publish)
         run: bunx --bun vite build && bunx electron-builder --linux --publish never

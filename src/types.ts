@@ -51,11 +51,18 @@ export interface AppState {
   selectedGroup: string | null;
 }
 
-/** One screen update: every rect's RGBA pixels are in `data`, starting at the rect's `offset`. */
-export interface FrameIPC {
+interface FrameRect { x: number; y: number; width: number; height: number; offset: number }
+
+/** One screen update as the server sent it: src/codec.ts decodes `data` into `size` bytes of RGBA, each rect at its `offset`. */
+export interface EncodedFrameIPC {
+  encoded: true;
   data: Uint8Array;
-  rects: Array<{ x: number; y: number; width: number; height: number; offset: number }>;
+  size: number;
+  rects: Array<FrameRect & { src: number; srcLen: number; bw: number; bh: number; compressed: boolean }>;
 }
+
+/** One screen update. Unless `encoded`, every rect's RGBA pixels are already in `data`, starting at the rect's `offset`. */
+export type FrameIPC = EncodedFrameIPC | { encoded?: undefined; data: Uint8Array; rects: FrameRect[] };
 
 export interface AudioDataIPC {
   data: Uint8Array; // raw PCM samples
@@ -97,7 +104,7 @@ declare global {
       connect: (connection: RdpConnection) => Promise<{ success: boolean; error?: string }>;
       disconnect: (connectionId: string) => Promise<boolean>;
       getStatus: (connectionId: string) => Promise<boolean>;
-      sessionListening: (connectionId: string) => void;
+      sessionListening: (connectionId: string, canDecode: boolean) => void;
       sendKeyboard: (connectionId: string, type: 'keydown' | 'keyup', scanCode: number, extended: boolean) => void;
       sendMouse: (connectionId: string, type: string, x: number, y: number, button?: string, wheelDelta?: number) => void;
       setDebug: (connectionId: string, enabled: boolean) => void;

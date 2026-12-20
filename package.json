@@ -13,7 +13,8 @@
     "build": "bunx --bun vite build",
     "preview": "bunx --bun vite preview",
     "electron:dev": "bunx --bun concurrently \"bunx --bun vite\" \"bunx wait-on http://localhost:5173 && bunx electron .\"",
-    "electron:build": "bun run generate-icons && bunx --bun vite build && bunx electron-builder",
+    "build:codec": "cd native/rdpea-codec && rustup target add wasm32-unknown-unknown && cargo build --release --target wasm32-unknown-unknown",
+    "electron:build": "bun run generate-icons && bun run build:codec && bunx --bun vite build && bunx electron-builder",
     "generate-icons": "bun scripts/svg-to-icon.js",
     "test": "bun test tests",
     "bench": "bun bench/run.ts"
@@ -76,13 +77,7 @@
           ]
         }
       ],
-      "icon": "build/icon.png",
-      "extraResources": [
-        {
-          "from": "native/rdpea-codec/target/release/rdpea_codec.dll",
-          "to": "native/rdpea_codec.dll"
-        }
-      ]
+      "icon": "build/icon.png"
     },
     "nsis": {
       "oneClick": true,

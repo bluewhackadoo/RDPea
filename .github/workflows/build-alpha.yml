@@ -83,8 +83,8 @@ jobs:
       - name: Generate icons
         run: bun run generate-icons
 
-      - name: Build native codec
-        run: cargo build --release --manifest-path native/rdpea-codec/Cargo.toml
+      - name: Build codec (WebAssembly)
+        run: bun run build:codec
 
       - name: Build & publish
         run: bunx --bun vite build && bunx electron-builder --win --publish always
@@ -134,6 +134,9 @@ jobs:
       - name: Generate icons
         run: bun run generate-icons
 
+      - name: Build codec (WebAssembly)
+        run: bun run build:codec
+
       - name: Build & publish
         run: bunx --bun vite build && bunx electron-builder --mac --publish always
         env:
@@ -182,6 +185,9 @@ jobs:
 
       - name: Generate icons
         run: bun run generate-icons
+
+      - name: Build codec (WebAssembly)
+        run: bun run build:codec
 
       # Alpha skips the snap target: this runner has no snapcraft, and a failing snap step
       # previously killed the Linux job (no latest-linux.yml was ever uploaded).

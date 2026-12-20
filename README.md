@@ -84,6 +84,7 @@ sudo snap install rdpea
 ### Prerequisites
 
 - [Bun](https://bun.sh) (latest)
+- [Rust](https://rustup.rs) (builds the bitmap decoder to WebAssembly; run `bun run build:codec` once before `electron:dev`)
 - Windows 10/11, macOS, or Linux (no external RDP dependencies)
 
 ### Install
@@ -121,10 +122,11 @@ This produces platform-specific installers in the `release/` folder:
 - `RDPea-[version].AppImage` — Portable AppImage
 
 The build process:
-1. Compiles TypeScript (Electron main process + RDP stack)
-2. Bundles React app with Vite
-3. Packages with electron-builder using the generated icon
-4. Creates platform-specific installers with proper code signing (if configured)
+1. Builds the bitmap decoder (`native/rdpea-codec`, Rust) to WebAssembly
+2. Compiles TypeScript (Electron main process + RDP stack)
+3. Bundles React app with Vite
+4. Packages with electron-builder using the generated icon
+5. Creates platform-specific installers with proper code signing (if configured)
 
 ## Project Structure
 

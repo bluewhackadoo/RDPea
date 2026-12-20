@@ -6,6 +6,8 @@ import {
   Monitor, PanelTopClose, PanelTop, Bug, ChevronDown, ChevronUp,
 } from 'lucide-react';
 import { FrameIPC, AudioDataIPC, PointerUpdateIPC } from '../types';
+import { instantiateCodec, Decode } from '../codec';
+import codecWasm from '../../native/rdpea-codec/target/wasm32-unknown-unknown/release/rdpea_codec.wasm?url';
 
 // DOM key code → RDP scan code mapping (matches electron/rdp/input.ts)
 const DOM_TO_SCANCODE: Record<string, { code: number; extended: boolean }> = {
@@ -106,14 +108,20 @@ const perf = {
   width: 0, height: 0,
   activatedAt: 0, firstPaintAt: 0, lastPaintAt: 0,
   flushes: 0, rects: 0, pixels: 0, paintMs: 0, maxPaintMs: 0,
+  decodeMs: 0, // bitmap decoding in this window (src/codec.ts); not part of paintMs
   latencies: [] as number[], // per flush: ms from the main process sending the oldest rect to it being painted
 };
 (window as any).__rdpeaPerf = perf;
 
+// The bitmap decoder, loaded with the page so it is ready before the first update arrives.
+// Null when it cannot load: the main process is told and decodes instead.
+let decode: Decode | null = null;
+const codecReady = fetch(codecWasm).then((r) => r.arrayBuffer()).then(instantiateCodec).then((d) => { decode = d; }, () => {});
+
 function perfActivated(width: number, height: number): void {
   Object.assign(perf, {
     epoch: perf.epoch + 1, width, height, activatedAt: Date.now(), firstPaintAt: 0, lastPaintAt: 0,
-    flushes: 0, rects: 0, pixels: 0, paintMs: 0, maxPaintMs: 0, latencies: [],
+    flushes: 0, rects: 0, pixels: 0, paintMs: 0, maxPaintMs: 0, decodeMs: 0, latencies: [],
   });
 }
 
@@ -407,8 +415,23 @@ export function SessionView() {
 
     // Union of everything painted this frame → one scaled blit to the screen
     let ux0 = Infinity, uy0 = Infinity, ux1 = -Infinity, uy1 = -Infinity;
+    let decodeMs = 0;
     for (const frame of frames) {
-      const src = frame.data;
+      let src = frame.data;
+      if (frame.encoded) {
+        if (!decode) continue; // in flight when the decoder failed
+        const t = performance.now();
+        try {
+          src = decode(frame);
+        } catch {
+          // shortcut: this update is lost (its area stays stale until the server repaints it); ask for a
+          // full refresh here if a decoder failure is ever seen in the field
+          decode = null;
+          if (connectionId) window.rdpea.sessionListening(connectionId, false); // main decodes from here on
+          continue;
+        }
+        decodeMs += performance.now() - t;
+      }
       for (const rect of frame.rects) {
         try {
           const needed = rect.width * rect.height * 4;
@@ -429,7 +452,8 @@ export function SessionView() {
     }
     if (ux1 > ux0 && uy1 > uy0) blit(ux0, uy0, ux1 - ux0, uy1 - uy0);
 
-    const paintMs = performance.now() - paintStart;
+    const paintMs = performance.now() - paintStart - decodeMs;
+    perf.decodeMs += decodeMs;
     const now = Date.now();
     perf.flushes++; perf.rects += rectCount; perf.pixels += pixelCount;
     perf.paintMs += paintMs;
@@ -437,7 +461,7 @@ export function SessionView() {
     if (!perf.firstPaintAt) perf.firstPaintAt = now;
     perf.lastPaintAt = now;
     if (sentAt && perf.latencies.length < 5000) perf.latencies.push(now - sentAt);
-  }, [getBackCtx, blit]);
+  }, [getBackCtx, blit, connectionId]);
 
   // Keep the viewport laid out: on connect, on resolution change, on window resize, on DPI change
   useLayoutEffect(() => {
@@ -597,8 +621,9 @@ export function SessionView() {
       if (connectionId) window.rdpea?.setDebug(connectionId, enabled);
     });
 
-    // Every listener above is attached: main can now deliver what it held while this page loaded
-    window.rdpea.sessionListening(connectionId);
+    // Every listener above is attached: main can now deliver what it held while this page loaded.
+    // Waiting for the decoder first tells main whether to send updates compressed.
+    codecReady.then(() => window.rdpea.sessionListening(connectionId, !!decode));
 
     // Check initial status (window may have been opened for a session that is already live)
     window.rdpea.getStatus(connectionId).then((connected) => {

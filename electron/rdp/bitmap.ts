@@ -2,7 +2,6 @@
 // Implements RLE decompression for 15/16/24/32 bpp bitmaps
 import { BufferReader } from './bufferReader';
 import { BitmapRect } from './types';
-import { nativeCodecLoaded, nativeDecode16 } from './nativeCodec';
 
 // Decompress an RLE-compressed RDP bitmap
 export function decompressBitmap(
@@ -113,24 +112,55 @@ export interface RgbaFrame {
 }
 
 /**
- * Decode one bitmap update PDU. All rects go into a single buffer: allocating one per rect cost
- * more than decoding it, and the buffer must cross IPC as one object (Electron serialises the whole
- * backing buffer for every view into it, so per-rect views of a shared buffer are ruinous).
+ * One bitmap update left as the server sent it, for a session window that decodes it itself
+ * (src/codec.ts). Sending this instead of pixels is what keeps IPC cheap: a desktop's worth of RGBA
+ * costs about 7 ms per megapixel to send, the compressed update next to nothing.
+ * `data` is a private copy of the update, `size` the RGBA byte count once decoded, and each rect's
+ * `offset` is where its pixels go in that output.
+ */
+export interface EncodedFrame {
+  encoded: true;
+  data: Uint8Array;
+  size: number;
+  rects: Array<{ x: number; y: number; width: number; height: number; offset: number; src: number; srcLen: number; bw: number; bh: number; compressed: boolean }>;
+}
+
+const MAX_PIXELS = 1 << 26; // the codec's own limit (native/rdpea-codec/src/lib.rs)
+
+/** Describe an update for the session window's decoder, or null when it has to be decoded here: not 16 bpp, or sizes that decoder refuses. */
+export function describeBitmapUpdate(update: Buffer): EncodedFrame | null {
+  const rects: EncodedFrame['rects'] = [];
+  let size = 0;
+  for (const r of parseBitmapUpdateData(update)) {
+    if (r.width <= 0 || r.height <= 0) continue;
+    const pixels = r.bitmapWidth * r.bitmapHeight;
+    if (r.bitsPerPixel !== 16 || pixels === 0 || pixels > MAX_PIXELS) return null;
+    rects.push({
+      x: r.x, y: r.y, width: r.width, height: r.height, offset: size,
+      src: r.data.byteOffset - update.byteOffset, srcLen: r.data.length, bw: r.bitmapWidth, bh: r.bitmapHeight, compressed: r.isCompressed,
+    });
+    size += r.width * r.height * 4;
+  }
+  if (size > MAX_PIXELS * 4) return null;
+  return { encoded: true, data: new Uint8Array(update), size, rects }; // the copy owns its ArrayBuffer: exactly these bytes cross IPC
+}
+
+/**
+ * Decode one bitmap update PDU here, in JS: the path for anything describeBitmapUpdate declines and
+ * for a session window without the WebAssembly decoder. All rects go into a single buffer, since
+ * allocating one per rect cost more than decoding it.
  */
 export function decodeBitmapUpdate(update: Buffer): RgbaFrame {
   const parsed = parseBitmapUpdateData(update).filter((r) => r.width > 0 && r.height > 0);
   let total = 0;
   for (const r of parsed) total += r.width * r.height * 4;
   const data = Buffer.alloc(total);
-  const useNative = nativeCodecLoaded();
   let offset = 0;
   const rects = parsed.map((rect) => {
     const bw = rect.bitmapWidth, bh = rect.bitmapHeight;
     const out = data.subarray(offset, offset + rect.width * rect.height * 4);
-    if (!(useNative && rect.bitsPerPixel === 16 && nativeDecode16(rect.isCompressed, rect.data, bw, bh, rect.width, rect.height, out))) {
-      const pixels = rect.isCompressed ? decompressBitmap(rect.data, bw, bh, rect.bitsPerPixel) : rect.data;
-      bitmapToRGBA(pixels, rect.width, rect.height, rect.bitsPerPixel, bw, bh).copy(out);
-    }
+    const pixels = rect.isCompressed ? decompressBitmap(rect.data, bw, bh, rect.bitsPerPixel) : rect.data;
+    bitmapToRGBA(pixels, rect.width, rect.height, rect.bitsPerPixel, bw, bh).copy(out);
     const entry = { x: rect.x, y: rect.y, width: rect.width, height: rect.height, offset };
     offset += out.length;
     return entry;

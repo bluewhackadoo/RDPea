@@ -15,7 +15,7 @@ contextBridge.exposeInMainWorld('rdpea', {
   connect: (connection: any) => ipcRenderer.invoke('rdp:connect', connection),
   disconnect: (connectionId: string) => ipcRenderer.invoke('rdp:disconnect', connectionId),
   getStatus: (connectionId: string) => ipcRenderer.invoke('rdp:status', connectionId),
-  sessionListening: (connectionId: string) => ipcRenderer.send('session:listening', connectionId),
+  sessionListening: (connectionId: string, canDecode: boolean) => ipcRenderer.send('session:listening', connectionId, canDecode),
 
   // Input forwarding (renderer → main → RDP server)
   sendKeyboard: (connectionId: string, type: 'keydown' | 'keyup', scanCode: number, extended: boolean) =>

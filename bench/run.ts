@@ -43,15 +43,19 @@ const median = (values: number[]) => { const s = values.filter(Number.isFinite).
 // ── run the stages ─────────────────────────────────────────────────────────────────────────
 if (!flag('no-build')) {
   console.log('Building…');
-  const b = run('bunx', ['--bun', 'vite', 'build']);
-  if (b.status !== 0) { console.error(b.stdout, b.stderr); process.exit(1); }
-  // Native codec (Windows x64). Without a Rust toolchain the app and the benchmark use the JS decoder.
+  // The page imports the WebAssembly codec, so it is built first
+  for (const [cmd, a] of [['bun', ['run', 'build:codec']], ['bunx', ['--bun', 'vite', 'build']]] as Array<[string, string[]]>) {
+    const b = run(cmd, a);
+    if (b.status !== 0) { console.error(b.stdout, b.stderr); process.exit(1); }
+  }
+  // Native build of the same codec (Windows x64), only so the decode stage can compare its kernels
   if (process.platform === 'win32') {
-    const c = spawnSync('cargo', ['build', '--release', '--manifest-path', path.join('native', 'rdpea-codec', 'Cargo.toml')], { cwd: root, encoding: 'utf8' });
-    if (c.error || c.status !== 0) console.log('Native codec not built (cargo missing or build failed): measuring the JS decoder.');
+    const c = spawnSync('cargo', ['build', '--release'], { cwd: path.join(root, 'native', 'rdpea-codec'), encoding: 'utf8' });
+    if (c.error || c.status !== 0) console.log('Native codec not built: its kernels are not compared.');
   }
 }
 const codecDll = path.join(root, 'native', 'rdpea-codec', 'target', 'release', 'rdpea_codec.dll');
+const codecWasm = path.join(root, 'native', 'rdpea-codec', 'target', 'wasm32-unknown-unknown', 'release', 'rdpea_codec.wasm');
 
 const liveProfile = option('live');
 const recordPath = flag('record') ? path.join(recordingsDir, `${(liveProfile || 'live').replace(/[^\w.-]/g, '_')}.bin`) : '';
@@ -76,7 +80,7 @@ console.log('Decode…');
 const decodeBundle = path.join(outDir, 'decode.cjs');
 const built = run('bun', ['build', path.join('bench', 'decode.ts'), '--target=node', '--format=cjs', '--external', 'koffi', `--outfile=${decodeBundle}`]);
 if (built.status !== 0) { console.error(built.stdout, built.stderr); process.exit(1); }
-const dec = run(electron, [decodeBundle, ...(recordings[0] ? [recordings[0]] : [])], { ELECTRON_RUN_AS_NODE: '1', RDPEA_CODEC_DLL: codecDll });
+const dec = run(electron, [decodeBundle, ...(recordings[0] ? [recordings[0]] : [])], { ELECTRON_RUN_AS_NODE: '1', RDPEA_CODEC_DLL: codecDll, RDPEA_CODEC_WASM: codecWasm });
 let decode: any;
 try { decode = JSON.parse(dec.stdout.trim().split('\n').pop() || ''); } catch { decode = { error: (dec.stderr || dec.stdout || 'no output').slice(0, 400) }; }
 
@@ -141,7 +145,7 @@ for (const [key, value] of Object.entries(summary)) {
   }
   console.log(`${key.padEnd(44)}${String(base ?? '').padStart(12)}${String(value).padStart(12)}${change.padStart(10)}`);
 }
-if (decode?.native && !decode.native.matchesJs) console.log(`\nREGRESSION: native decoder output differs from the JS decoder (${decode.native.mismatches} of ${decode.native.casesCompared} cases)`);
+for (const k of ['wasm', 'native']) if (decode?.[k] && !decode[k].matchesJs) console.log(`\nREGRESSION: ${k} decoder output differs from the JS decoder (${decode[k].mismatches} of ${decode[k].casesCompared} cases)`);
 if (syn && !syn.earlyDelivery) console.log('\nREGRESSION: messages sent before the session page loaded were lost (earlyDelivery=false)');
 for (const [stage, body] of [['live', live], ['synthetic', synthetic], ['decode', decode]] as Array<[string, any]>) {
   if (body?.error) console.log(`\n${stage} failed: ${body.error}`);

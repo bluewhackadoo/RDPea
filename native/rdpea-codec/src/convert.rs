@@ -1,11 +1,12 @@
 //! RGB565 (little-endian, bottom-up) to RGBA8888 (top-down), one row at a time.
 //!
-//! Three interchangeable row kernels, all byte-identical to the lookup tables in bitmap.ts:
+//! Interchangeable row kernels, all byte-identical to the lookup tables in bitmap.ts:
 //!   5-bit channel: (v * 527 + 23) >> 6      6-bit channel: (v * 259 + 33) >> 6
 //!
 //! - `row_portable`: plain Rust, vectorised by the compiler for the baseline target (SSE2)
 //! - `row_avx2`:     AVX2 intrinsics, 16 pixels per step
 //! - `row_asm`:      hand-written AVX2 assembly, 32 pixels per step
+//! - `row_simd128`:  WebAssembly SIMD, 8 pixels per step (the build the app ships)
 //!
 //! The SIMD kernels are only ever called after `is_x86_feature_detected!("avx2")`.
 
@@ -20,6 +21,32 @@ pub fn row_portable(src: &[u8], dst: &mut [u8]) {
         d[2] = (((p & 0x1F) * 527 + 23) >> 6) as u8;
         d[3] = 255;
     }
+}
+
+/// WebAssembly SIMD, 8 pixels per step. The renderer runs this build (see src/codec.ts).
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+pub fn row_simd128(src: &[u8], dst: &mut [u8]) {
+    use core::arch::wasm32::*;
+    assert!(dst.len() == src.len() * 2);
+    let blocks = src.len() / 16;
+    let (m5, m6) = (u16x8_splat(0x1F), u16x8_splat(0x3F));
+    let (k527, k23, k259, k33) = (u16x8_splat(527), u16x8_splat(23), u16x8_splat(259), u16x8_splat(33));
+    let alpha = u16x8_splat(0xFF00);
+    for i in 0..blocks {
+        // SAFETY: i < blocks, so 16 source bytes and 32 destination bytes are in bounds (length asserted above).
+        unsafe {
+            let px = v128_load(src.as_ptr().add(i * 16) as *const v128);
+            let r = u16x8_shr(u16x8_add(u16x8_mul(u16x8_shr(px, 11), k527), k23), 6);
+            let g = u16x8_shr(u16x8_add(u16x8_mul(v128_and(u16x8_shr(px, 5), m6), k259), k33), 6);
+            let b = u16x8_shr(u16x8_add(u16x8_mul(v128_and(px, m5), k527), k23), 6);
+            let rg = v128_or(r, u16x8_shl(g, 8)); // bytes R,G per pixel
+            let ba = v128_or(b, alpha);           // bytes B,A per pixel
+            let out = dst.as_mut_ptr().add(i * 32) as *mut v128;
+            v128_store(out, i16x8_shuffle::<0, 8, 1, 9, 2, 10, 3, 11>(rg, ba));
+            v128_store(out.add(1), i16x8_shuffle::<4, 12, 5, 13, 6, 14, 7, 15>(rg, ba));
+        }
+    }
+    row_portable(&src[blocks * 16..], &mut dst[blocks * 32..]);
 }
 
 #[cfg(target_arch = "x86_64")]

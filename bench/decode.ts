@@ -1,16 +1,17 @@
-// Decode benchmark: replays bitmap updates through the main-process decoder and reports
-// megapixels per second. bench/run.ts bundles this and runs it under Electron's Node, i.e. the
+// Decode benchmark: replays bitmap updates through the decoders and reports megapixels per second. bench/run.ts bundles this and runs it under Electron's Node, i.e. the
 // same V8 as the app.
 //
 // Input: a recording made by a live run (bench/recordings/*.bin, real server traffic), or, when
 // none exists, generated uncompressed 16-bpp tiles (which never reach the RLE decompressor).
 //
-// Reports: the product path (native codec when it loads, else JS), the JS decoder stage by stage,
-// each native colour-conversion kernel, and a correctness gate: native output must equal JS output
-// byte for byte on the recording and on fuzzed streams.
+// Reports: the path the app takes (the WebAssembly codec the session window runs, else JS), the JS
+// decoder stage by stage, each colour-conversion kernel of the native build, and a correctness
+// gate: WebAssembly and native output must equal JS output byte for byte on the recording and on
+// fuzzed streams.
 import fs from 'fs';
 import * as bitmap from '../electron/rdp/bitmap';
-import { nativeCodecLoaded, nativeDecode16, setNativeKernel } from '../electron/rdp/nativeCodec';
+import { wrapCodec, Decode } from '../src/codec';
+import { nativeCodecLoaded, nativeDecode16, setNativeKernel } from './nativeCodec';
 
 function loadRecording(path: string): Buffer[] {
   const file = fs.readFileSync(path);
@@ -70,8 +71,41 @@ const jsDecode = (r: (typeof allRects)[number]) =>
   bitmap.bitmapToRGBA(r.isCompressed ? bitmap.decompressBitmap(r.data, r.bitmapWidth, r.bitmapHeight, r.bitsPerPixel) : r.data,
     r.width, r.height, r.bitsPerPixel, r.bitmapWidth, r.bitmapHeight);
 
-// ── the path the app takes ──
-const product = rate(() => { for (const u of updates) bitmap.decodeBitmapUpdate(u); });
+// Fuzz: random and opcode-heavy streams with random geometry. Any byte string is a valid RLE
+// stream to the JS decoder, so it serves as the oracle for malformed and truncated input too.
+function fuzz(check: (i: number, compressed: boolean, data: Buffer, bw: number, bh: number, w: number, h: number, expected: Buffer) => void): void {
+  let seed = 12345;
+  const rnd = (n: number) => { seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0; return seed % n; };
+  const ops = [0x00, 0x20, 0x40, 0x60, 0x80, 0xC0, 0xD0, 0xE0, 0xF0, 0xF1, 0xF2, 0xF3, 0xF4, 0xF6, 0xF7, 0xF8, 0xF9, 0xFA, 0xFD, 0xFE, 0xA0, 0xF5, 0xFF];
+  for (let i = 0; i < 100000; i++) {
+    const bw = 1 + rnd(70), bh = 1 + rnd(40), w = Math.max(1, bw - rnd(5) + rnd(3)), h = Math.max(1, bh - rnd(4) + rnd(3));
+    const compressed = i % 5 !== 0;
+    const data = Buffer.allocUnsafe(compressed ? rnd(i % 7 === 0 ? 4 : 160) : Math.max(0, bw * bh * 2 - rnd(6)));
+    for (let j = 0; j < data.length; j++) data[j] = compressed && rnd(3) === 0 ? (ops[rnd(ops.length)] | rnd(i % 3 === 0 ? 1 : 32)) & 0xFF : rnd(256);
+    check(i, compressed, data, bw, bh, w, h, bitmap.bitmapToRGBA(compressed ? bitmap.decompressBitmap(data, bw, bh, 16) : data, w, h, 16, bw, bh));
+  }
+}
+
+// ── the path the app takes: the update described in the main process, decoded by the WebAssembly codec ──
+const wasmPath = process.env.RDPEA_CODEC_WASM; // set by bench/run.ts
+const newCodec = (): Decode => wrapCodec(new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(wasmPath!))));
+let codec: Decode | null = wasmPath && fs.existsSync(wasmPath) ? newCodec() : null;
+const appDecode = (u: Buffer) => { const f = codec && bitmap.describeBitmapUpdate(u); return f ? codec!(f) : bitmap.decodeBitmapUpdate(u).data; };
+const product = rate(() => { for (const u of updates) appDecode(u); });
+
+let wasm: any = null;
+if (codec) {
+  let mismatches = 0, cases = 0;
+  const same = (decoded: () => Uint8Array, expected: Buffer) => {
+    cases++;
+    try { if (!expected.equals(decoded())) mismatches++; } catch { mismatches++; codec = newCodec(); } // a trap leaves the instance unusable
+  };
+  for (const u of updates) same(() => appDecode(u), bitmap.decodeBitmapUpdate(u).data);
+  fuzz((_i, compressed, data, bw, bh, w, h, expected) => same(() => codec!({
+    encoded: true, data, size: w * h * 4, rects: [{ x: 0, y: 0, width: w, height: h, offset: 0, src: 0, srcLen: data.length, bw, bh, compressed }],
+  }), expected));
+  wasm = { matchesJs: mismatches === 0, casesCompared: cases, mismatches };
+}
 
 // ── the JS decoder, stage by stage (the only decoder off Windows) ──
 const stage = { parse: 0, decompress: 0, convert: 0 };
@@ -96,7 +130,7 @@ const js = rate(() => {
 const stageTotal = stage.parse + stage.decompress + stage.convert;
 const perMP = (ms: number) => r2((ms / stageTotal) * (1000 / js)); // share of the JS decoder's ms per megapixel
 
-// ── native codec: correctness gate, then each kernel ──
+// ── native build (benchmark only): correctness gate, then each kernel ──
 let native: any = null;
 if (nativeCodecLoaded()) {
   const nativeDecode = (compressed: boolean, data: Buffer, bw: number, bh: number, w: number, h: number) => {
@@ -114,37 +148,36 @@ if (nativeCodecLoaded()) {
       if (!out || !out.equals(jsDecode(r))) mismatches++;
     }
   }
-  // Fuzz: random and opcode-heavy streams with random geometry. Any byte string is a valid RLE
-  // stream to the JS decoder, so it serves as the oracle for malformed and truncated input too.
-  let seed = 12345;
-  const rnd = (n: number) => { seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0; return seed % n; };
-  const ops = [0x00, 0x20, 0x40, 0x60, 0x80, 0xC0, 0xD0, 0xE0, 0xF0, 0xF1, 0xF2, 0xF3, 0xF4, 0xF6, 0xF7, 0xF8, 0xF9, 0xFA, 0xFD, 0xFE, 0xA0, 0xF5, 0xFF];
-  for (let i = 0; i < 100000; i++) {
-    const bw = 1 + rnd(70), bh = 1 + rnd(40), w = Math.max(1, bw - rnd(5) + rnd(3)), h = Math.max(1, bh - rnd(4) + rnd(3));
-    const compressed = i % 5 !== 0;
-    const data = Buffer.allocUnsafe(compressed ? rnd(i % 7 === 0 ? 4 : 160) : Math.max(0, bw * bh * 2 - rnd(6)));
-    for (let j = 0; j < data.length; j++) data[j] = compressed && rnd(3) === 0 ? (ops[rnd(ops.length)] | rnd(i % 3 === 0 ? 1 : 32)) & 0xFF : rnd(256);
+  fuzz((i, compressed, data, bw, bh, w, h, expected) => {
     setNativeKernel(1 + (i % 3));
     cases++;
     const out = nativeDecode(compressed, data, bw, bh, w, h);
-    const expected = bitmap.bitmapToRGBA(compressed ? bitmap.decompressBitmap(data, bw, bh, 16) : data, w, h, 16, bw, bh);
     if (!out || !out.equals(expected)) mismatches++;
-  }
+  });
   native = { matchesJs: mismatches === 0, casesCompared: cases, mismatches, kernelMegapixelsPerSecond: {} as Record<string, number> };
   for (const [kernel, name] of kernels) {
     setNativeKernel(kernel);
-    native.kernelMegapixelsPerSecond[name] = rate(() => { for (const u of updates) bitmap.decodeBitmapUpdate(u); });
+    native.kernelMegapixelsPerSecond[name] = rate(() => {
+      for (const u of updates) {
+        // One output buffer per update, as the app did when it used this build
+        const rects = bitmap.parseBitmapUpdateData(u);
+        const out = Buffer.alloc(rects.reduce((n, r) => n + r.width * r.height * 4, 0));
+        let o = 0;
+        for (const r of rects) { const len = r.width * r.height * 4; nativeDecode16(r.isCompressed, r.data, r.bitmapWidth, r.bitmapHeight, r.width, r.height, out.subarray(o, o + len)); o += len; }
+      }
+    });
   }
   setNativeKernel(0);
 }
 
 console.log(JSON.stringify({
   source: recording ? 'recording' : 'generated raw 16-bpp tiles (no RLE)',
-  codec: nativeCodecLoaded() ? 'native' : 'js',
+  codec: codec ? 'wasm' : 'js',
   updates: updates.length,
   megapixelsPerPass: r2(megapixelsPerPass),
   compressedShare: r2(allRects.filter((r) => r.isCompressed).length / allRects.length),
   megapixelsPerSecond: product,
   js: { megapixelsPerSecond: js, msPerMegapixel: { parse: perMP(stage.parse), decompress: perMP(stage.decompress), convert: perMP(stage.convert) } },
+  wasm,
   native,
 }));

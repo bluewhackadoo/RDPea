@@ -1,8 +1,13 @@
-//! Native bitmap decoder for the RDPea Electron client, loaded through koffi.
+//! Bitmap decoder for the RDPea Electron client.
+//!
+//! The app ships the WebAssembly build (wasm32-unknown-unknown), which the session window runs so
+//! that only compressed data crosses IPC. The native build (a DLL loaded through koffi) exists for
+//! the benchmark, which compares its kernels.
 //!
 //! The input is whatever the RDP server sent, so the exported functions validate every length
-//! and never read or write outside the buffers they are given. A panic is caught and reported
-//! as an error code; the caller then falls back to the JS decoder for that bitmap.
+//! and never read or write outside the buffers they are given. In the native build a panic is
+//! caught and reported as an error code; in WebAssembly it traps, and the page hands decoding
+//! back to the main process.
 
 #[cfg(not(target_endian = "little"))]
 compile_error!("rdpea-codec assumes a little-endian target");
@@ -36,6 +41,9 @@ fn row_kernel() -> convert::RowFn {
             _ => convert::row_avx2,
         };
     }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    return convert::row_simd128;
+    #[allow(unreachable_code)]
     convert::row_portable
 }
 
@@ -102,4 +110,21 @@ pub unsafe extern "C" fn rdpea_convert16(
     let dst = std::slice::from_raw_parts_mut(dst, dst_len);
     let done = catch_unwind(AssertUnwindSafe(|| convert::to_rgba(src, bw, bh, w, h, dst, row_kernel())));
     if done.is_ok() { 0 } else { -3 }
+}
+
+/// WebAssembly build only (the renderer decodes there): a region of this module's memory for the
+/// caller to fill (`which` 0, the update as received) or read (`which` 1, the RGBA output).
+/// The pointer is valid until the next call with the same `which`.
+#[cfg(target_arch = "wasm32")]
+#[no_mangle]
+pub extern "C" fn rdpea_buffer(which: u32, len: usize) -> *mut u8 {
+    thread_local! {
+        static BUFFERS: RefCell<[Vec<u8>; 2]> = const { RefCell::new([Vec::new(), Vec::new()]) };
+    }
+    BUFFERS.with(|b| {
+        let mut b = b.borrow_mut();
+        let v = &mut b[(which & 1) as usize];
+        if v.len() < len { v.resize(len, 0); }
+        v.as_mut_ptr()
+    })
 }
