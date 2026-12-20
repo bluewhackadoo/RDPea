@@ -283,8 +283,6 @@ async function runLive(host: BenchHost): Promise<any> {
         activationsMs: s.activations.map((a) => round(a)), rendererEpoch: p.epoch,
       };
 
-      // One picture of what was painted, for checking by eye that the decoder and the page agree
-      if (env('SCREENSHOT') && i === 1) fs.writeFileSync(env('SCREENSHOT'), (await win.webContents.capturePage()).toPNG());
 
       // Resizing needs the server's Display Control channel, which some servers open late
       for (const deadline = Date.now() + 45000; !client.supportsDynamicResize() && Date.now() < deadline && !error;) await sleep(100);
@@ -318,6 +316,9 @@ async function runLive(host: BenchHost): Promise<any> {
         });
       }
     }
+    // One picture of what was painted, for checking by eye that the decoder and the page agree.
+    // Taken last: the server's first frame is a blank desktop, the real one follows a moment later
+    if (env('SCREENSHOT') && i === 1 && !win.isDestroyed()) { await sleep(2000); fs.writeFileSync(env('SCREENSHOT'), (await win.webContents.capturePage()).toPNG()); }
     if (!win.isDestroyed()) win.close();
     await sleep(1500); // let the server release the session before the next connect
   }
